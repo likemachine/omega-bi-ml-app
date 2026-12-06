@@ -1,0 +1,6 @@
+-r omega-bi-mcp/requirements.txt
+psycopg[binary]>=3.1
+starlette>=0.37
+uvicorn[standard]>=0.30
+sse-starlette>=2.0
+websockets>=12.0

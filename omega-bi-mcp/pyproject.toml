@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omega-bi-mcp"
+version = "1.0.0"
+description = "Standalone FastMCP server and REST client for OmegaBI Release 3.3+"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=2.0",
+    "pydantic>=2.0",
+    "python-dotenv>=1.0",
+]
+
+[project.scripts]
+omega-bi-mcp = "omega_bi_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["omega_bi_mcp*"]

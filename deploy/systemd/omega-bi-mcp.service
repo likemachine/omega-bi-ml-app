@@ -1,0 +1,15 @@
+[Unit]
+Description=OmegaBI FastMCP Server (port 8891)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/omega-bi-ml-assistant
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/omega-bi-ml-assistant:/opt/omega-bi-ml-assistant/omega-bi-mcp
+ExecStart=/opt/omega-bi-ml-assistant/.venv/bin/python -m omega_bi_mcp.server
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

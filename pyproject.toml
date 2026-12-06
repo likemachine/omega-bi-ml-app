@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omega-bi-ml-assistant"
+version = "1.0.0"
+description = "Schema-agnostic AutoML Web Window, Standalone MCP Server, and LMOS Agent for OmegaBI"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=2.0",
+    "pydantic>=2.0",
+    "python-dotenv>=1.0",
+    "psycopg[binary]>=3.1",
+    "starlette>=0.37",
+    "uvicorn[standard]>=0.30",
+    "sse-starlette>=2.0",
+    "websockets>=12.0",
+]
+
+[project.scripts]
+omega-bi-mcp = "omega_bi_mcp.server:main"
+omega-bi-web = "app.web_app:main"
+omega-bi-lmos-agent = "app.omega_lmos_agent:main"
+
+[tool.setuptools.packages.find]
+where = [".", "omega-bi-mcp"]
+include = ["app*", "omega_bi_mcp*"]

@@ -1,0 +1,15 @@
+[Unit]
+Description=OmegaBI LMOS GraphQL-WS Agent (port 8892)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/omega-bi-ml-assistant
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/omega-bi-ml-assistant:/opt/omega-bi-ml-assistant/omega-bi-mcp
+ExecStart=/opt/omega-bi-ml-assistant/.venv/bin/python /opt/omega-bi-ml-assistant/app/omega_lmos_agent.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
