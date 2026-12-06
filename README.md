@@ -25,6 +25,7 @@ omega-bi-ml-app/
 │   ├── ml_engine.py       # Pure-Python AutoML (Ridge, Poly2, CART, LogReg, K-Means++ auto-k) + даты
 │   ├── web_app.py         # Starlette + SSE веб-интерфейс
 │   └── omega_lmos_agent.py
+├── docs/                  # Подробная документация (архитектура, ML, MCP-инструменты, настройка)
 └── deploy/                # Шаблоны systemd-юнитов и манифест для K3s/LMOS
     ├── k8s/omega-bi-agent.yaml
     └── systemd/
@@ -93,3 +94,15 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCount
 
 - Юниты `systemd` и скрипт установки лежат в `deploy/systemd/`.
 - Манифест `Service` + `Endpoints` + `Agent` (`lmos.eclipse/v1`) находится в `deploy/k8s/omega-bi-agent.yaml`. Перед применением укажите IP хоста в `Endpoints` и при необходимости добавьте capability `omegabi-ml-dashboards` в ваш `Channel`.
+
+---
+
+## Документация
+
+Подробное описание архитектуры, этапов работы ML/LLM, всех инструментов MCP-сервера и параметров настройки вынесено в каталог [docs/](docs/README.md):
+
+- [docs/README.md](docs/README.md) — оглавление и общая схема взаимодействия компонентов
+- [docs/architecture.md](docs/architecture.md) — как работает приложение (5 этапов, Auto-JOIN, витрины `ml_*`, API)
+- [docs/ml-pipeline.md](docs/ml-pipeline.md) — на каких этапах задействованы Ollama LLM и pure-Python AutoML
+- [docs/mcp-server.md](docs/mcp-server.md) — устройство MCP-сервера (`Standalone` / `Full`) и описание всех 8 инструментов
+- [docs/configuration.md](docs/configuration.md) — переменные `.env`, права PostgreSQL, SSH-туннель, `systemd` и K3s/LMOS
