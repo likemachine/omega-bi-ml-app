@@ -1,4 +1,4 @@
-"""Standalone FastMCP server for OmegaBI (with optional AutoML+PostgreSQL tools if 'app' is installed)."""
+"""Standalone FastMCP server for OmegaBI (with native chart builders + optional AutoML tools)."""
 
 from __future__ import annotations
 
@@ -32,15 +32,18 @@ except ImportError:
 settings = get_settings()
 _EXTRA_DESC = (
     " Also includes PostgreSQL multi-schema inspection, Foreign-Key Auto-JOIN, "
-    "and AutoML dashboard generation."
+    "and AutoML dashboard generation with native charts."
     if _HAS_AUTOML
-    else " Running in standalone OmegaBI-only mode."
+    else " Running in standalone OmegaBI-only mode with full native chart building."
 )
 mcp = FastMCP(
     name="omega-bi-mcp",
     instructions=(
         "High-level MCP server for OmegaBI analytics. Lets agents discover OmegaBI "
-        "datasources, data models, applications, and dashboards, create or update dashboards, "
+        "datasources, data models, applications, dashboards, and supported native chart types; "
+        "create or update dashboards; add interactive charts (column, bar, line, area, combo, "
+        "stacked_column, scatter, bubble, heatmap, pie, donut, gauge, table, card) backed by "
+        "OmegaBI Data Models, external datasources via Trino, or inline data rows; "
         "and delete obsolete dashboards." + _EXTRA_DESC
     ),
 )
@@ -148,6 +151,156 @@ def list_omega_dashboards(app_name: str = "AI ML Dashboards") -> list[dict[str, 
 
 
 @mcp.tool()
+def get_omega_dashboard_widgets(dashboard_guid: str) -> list[dict[str, Any]]:
+    """List widgets currently placed on a specific OmegaBI dashboard (type, template, grid position)."""
+    client = OmegaBIClient(settings)
+    widgets = client.get_dashboard_widgets(dashboard_guid)
+    return [
+        {
+            "guid": w.get("guid"),
+            "name": w.get("name"),
+            "type": (w.get("settings") or {}).get("type"),
+            "group_type": (w.get("settings") or {}).get("groupType"),
+            "template": (w.get("settings") or {}).get("template"),
+            "desktop": (w.get("breakpoints") or {}).get("desktop"),
+        }
+        for w in widgets
+    ]
+
+
+@mcp.tool()
+def list_omega_chart_types() -> list[dict[str, Any]]:
+    """
+    List all native OmegaBI chart types supported by add_omega_chart_widget and
+    create_omega_chart_dashboard (column, bar, line, area, combo, stacked_column,
+    scatter, bubble, heatmap, pie, donut, gauge, table, card).
+    """
+    return OmegaBIClient.list_chart_types()
+
+
+@mcp.tool()
+def create_omega_dashboard(
+    name: str,
+    description: str = "",
+    app_name: str = "AI ML Dashboards",
+) -> dict[str, Any]:
+    """Create a new empty OmegaBI dashboard in the given application and return its GUID and URL."""
+    client = OmegaBIClient(settings)
+    return client.create_dashboard(name=name, description=description, app_name=app_name)
+
+
+@mcp.tool()
+def add_omega_chart_widget(
+    dashboard_guid: str,
+    chart_type: str,
+    name: str,
+    x_field: str | None = None,
+    y_field: str | None = None,
+    y_fields: list[str] | None = None,
+    y2_field: str | None = None,
+    value_field: str | None = None,
+    size_field: str | None = None,
+    label_field: str | None = None,
+    columns: list[str] | None = None,
+    series_names: list[str] | None = None,
+    data_rows: list[dict[str, Any]] | None = None,
+    table_name: str | None = None,
+    external_ds_guid: str | None = None,
+    external_schema: str = "public",
+    aggregation: str | None = None,
+    where_filters: list[dict[str, Any]] | None = None,
+    order_by: dict[str, str] | None = None,
+    limit: int | None = None,
+    x_is_date: bool = False,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    html_text: str | None = None,
+    x: int = 0,
+    y: int = 0,
+    width: int = 18,
+    height: int = 10,
+    model_guid: str | None = None,
+    replace_widget_guid: str | None = None,
+) -> dict[str, Any]:
+    """
+    Add a native interactive OmegaBI chart widget to an existing dashboard.
+
+    Supported chart_type values: column, bar, line, area, combo, stacked_column,
+    scatter, bubble, heatmap, pie, donut, gauge, table, card.
+
+    Data source (choose one):
+    1. data_rows: list of dicts rendered via Trino inline query (works without ETL sync).
+    2. table_name (with model_guid or default model): live query on an OmegaBI Data Model table.
+    3. table_name + external_ds_guid: live Trino query on an OmegaBI external datasource table.
+
+    Desktop grid is 36 columns wide (e.g. width=18 for half-width, width=36 for full-width).
+    """
+    spec: dict[str, Any] = {
+        "chart_type": chart_type,
+        "name": name,
+        "x_field": x_field,
+        "y_field": y_field,
+        "y_fields": y_fields,
+        "y2_field": y2_field,
+        "value_field": value_field,
+        "size_field": size_field,
+        "label_field": label_field,
+        "columns": columns,
+        "series_names": series_names,
+        "data_rows": data_rows,
+        "table_name": table_name,
+        "external_ds_guid": external_ds_guid,
+        "external_schema": external_schema,
+        "aggregation": aggregation,
+        "where_filters": where_filters,
+        "order_by": order_by,
+        "limit": limit,
+        "x_is_date": x_is_date,
+        "min_val": min_val,
+        "max_val": max_val,
+        "html_text": html_text,
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+    }
+    client = OmegaBIClient(settings)
+    return client.add_chart_widget(
+        dashboard_guid=dashboard_guid,
+        widget_spec=spec,
+        model_guid=model_guid,
+        replace_widget_guid=replace_widget_guid,
+    )
+
+
+@mcp.tool()
+def create_omega_chart_dashboard(
+    title: str,
+    widgets: list[dict[str, Any]],
+    description: str = "",
+    app_name: str = "AI ML Dashboards",
+    model_guid: str | None = None,
+    existing_dashboard_guid: str | None = None,
+) -> dict[str, Any]:
+    """
+    Create or replace a complete multi-chart OmegaBI dashboard in a single batch transaction.
+
+    Each item in `widgets` is a dict matching `add_omega_chart_widget` fields (at minimum
+    `chart_type`, `name`, field mappings, and either `data_rows` or `table_name`). If `x`/`y`
+    are omitted on widgets, they are laid out automatically on the 36-column desktop grid.
+    """
+    client = OmegaBIClient(settings)
+    return client.create_chart_dashboard(
+        title=title,
+        widgets=widgets,
+        description=description,
+        app_name=app_name,
+        model_guid=model_guid,
+        existing_dashboard_guid=existing_dashboard_guid,
+    )
+
+
+@mcp.tool()
 def delete_omega_dashboard(dashboard_guid: str) -> dict[str, Any]:
     """Delete an OmegaBI dashboard by its GUID."""
     client = OmegaBIClient(settings)
@@ -175,7 +328,7 @@ if _HAS_AUTOML:
         """
         Execute an end-to-end AutoML workflow (inspect source Postgres across schemas,
         extract datetime features, compare models, lazily save run_id results, generate
-        Russian LLM summary, and create or update an OmegaBI dashboard).
+        Russian LLM summary, and create or update an OmegaBI dashboard with native charts).
         """
         schema_info = db_store.inspect_source_db(
             settings.default_source_pg_dsn, schema_filter=schema_name

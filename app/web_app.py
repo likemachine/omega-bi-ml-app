@@ -105,6 +105,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .check-line input { width: auto; }
   .history-item { padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
   .history-item:last-child { border-bottom: 0; }
+  .hidden { display: none !important; }
+  .row2.single-col { grid-template-columns: 1fr; margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -112,7 +114,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <header>
     <div>
       <h1>OmegaBI AI Аналитика</h1>
-      <div class="muted">Любая схема PostgreSQL + Авто-JOIN + Временные признаки → AutoML → Ollama вывод → Дашборд OmegaBI</div>
     </div>
     <div class="badges" id="healthBadges">
       <span class="badge">Проверка сервисов...</span>
@@ -120,7 +121,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </header>
 
   <div class="banner" id="tunnelBanner">
-    <b>Туннель до OmegaBI (порт 18443) не обнаружен.</b> ML-расчёт и сохранение витрин в PostgreSQL сработают сразу, а для автоматического создания дашборда в OmegaBI запустите на клиентской машине команду:<br>
+    <b>Туннель до OmegaBI (порт 18443) не обнаружен.</b><br>
     <code>ssh -N -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R 127.0.0.1:18443:&lt;OMEGA_IP&gt;:443 &lt;USER&gt;@&lt;SERVER_IP&gt;</code>
   </div>
 
@@ -167,23 +168,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2>История запусков <button class="btn btn-ghost btn-sm" onclick="loadRuns()">Обновить</button></h2>
+        <h2>
+          История запусков
+          <span style="display:flex;gap:6px;">
+            <button class="btn btn-ghost btn-sm" onclick="loadRuns()">Обновить</button>
+            <button class="btn btn-ghost btn-sm" id="clearRunsBtn" onclick="clearRuns()" style="color:var(--err);">Очистить</button>
+          </span>
+        </h2>
         <div id="runsBox"><span class="muted">Загрузка...</span></div>
       </div>
     </div>
 
     <div>
       <div class="card">
-        <h2>2. Аналитический / AutoML запрос</h2>
+        <h2>2. Аналитический запрос</h2>
         <label>Что предсказать или проанализировать?</label>
-        <textarea id="queryInput" placeholder="Введите аналитический запрос на русском или выберите пример под загруженную БД..."></textarea>
+        <textarea id="queryInput" placeholder="Введите аналитический запрос на русском..."></textarea>
 
-        <div class="presets" id="presetsBox">
+        <div class="presets hidden" id="presetsBox">
           <span class="muted">Примеры запросов появятся после загрузки схемы БД...</span>
         </div>
 
-        <div class="row2">
-          <div>
+        <div class="row2 single-col" id="taskActionRow">
+          <div id="taskTypeWrap" class="hidden">
             <label>Режим выбора задачи</label>
             <select id="taskType">
               <option value="">Авто (определяет LLM + планировщик)</option>
@@ -252,6 +259,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <script>
+const UI_FEATURES = {
+  showPresets: false,
+  showTaskSelector: false,
+  showClearHistory: true,
+};
+
+function applyUiFeatures() {
+  document.getElementById('presetsBox').classList.toggle('hidden', !UI_FEATURES.showPresets);
+  document.getElementById('taskTypeWrap').classList.toggle('hidden', !UI_FEATURES.showTaskSelector);
+  document.getElementById('taskActionRow').classList.toggle('single-col', !UI_FEATURES.showTaskSelector);
+  document.getElementById('clearRunsBtn').classList.toggle('hidden', !UI_FEATURES.showClearHistory);
+}
+
 let cachedTables = [];
 let suggestedPresets = [];
 
@@ -329,7 +349,7 @@ function renderPresets() {
     `<button class="preset" onclick="applyPresetIdx(${i})">${p.label}</button>`
   ).join('');
   const qi = document.getElementById('queryInput');
-  if (!qi.value.trim() && suggestedPresets[0]) {
+  if (UI_FEATURES.showPresets && !qi.value.trim() && suggestedPresets[0]) {
     qi.value = suggestedPresets[0].query;
   }
 }
@@ -382,6 +402,21 @@ async function loadRuns() {
     ).join('');
   } catch (e) {
     box.innerHTML = '<span class="muted">Не удалось загрузить историю</span>';
+  }
+}
+
+async function clearRuns() {
+  if (!confirm('Очистить историю запусков?')) return;
+  try {
+    const r = await fetch('/api/runs/clear', {method: 'POST'});
+    const d = await r.json();
+    if (!r.ok) {
+      alert('Не удалось очистить историю: ' + (d.error || r.status));
+      return;
+    }
+    loadRuns();
+  } catch (e) {
+    alert('Ошибка сети при очистке истории');
   }
 }
 
@@ -499,6 +534,7 @@ async function runAnalysis() {
   }
 }
 
+applyUiFeatures();
 loadHealth();
 inspectDb();
 loadRuns();
@@ -775,6 +811,14 @@ async def runs(_: Request) -> JSONResponse:
     return JSONResponse({"runs": db_store.list_recent_runs(settings.results_pg_dsn)})
 
 
+async def clear_runs_endpoint(_: Request) -> JSONResponse:
+    try:
+        deleted = await asyncio.to_thread(db_store.clear_runs, settings.results_pg_dsn)
+        return JSONResponse({"cleared": True, "deleted": deleted})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
 app = Starlette(
     routes=[
         Route("/", index, methods=["GET"]),
@@ -784,6 +828,7 @@ app = Starlette(
         Route("/api/analyze", analyze, methods=["POST"]),
         Route("/api/analyze-stream", analyze_stream, methods=["POST"]),
         Route("/api/runs", runs, methods=["GET"]),
+        Route("/api/runs/clear", clear_runs_endpoint, methods=["POST"]),
     ]
 )
 

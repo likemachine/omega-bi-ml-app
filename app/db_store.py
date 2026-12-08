@@ -675,3 +675,25 @@ def list_recent_runs(results_dsn: str, limit: int = 15) -> list[dict[str, Any]]:
                 }
                 for r in cur.fetchall()
             ]
+
+
+def clear_runs(results_dsn: str) -> dict[str, int]:
+    """Delete all saved run records from existing ML showcase tables."""
+    tables = (
+        "ml_runs",
+        "ml_feature_importance",
+        "ml_regression",
+        "ml_classification",
+        "ml_clustering",
+    )
+    deleted: dict[str, int] = {}
+    with psycopg.connect(results_dsn, connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            for tbl in tables:
+                cur.execute("SELECT to_regclass(%s)", (f"public.{tbl}",))
+                if not cur.fetchone()[0]:
+                    continue
+                cur.execute(sql.SQL("DELETE FROM public.{}").format(sql.Identifier(tbl)))
+                deleted[tbl] = cur.rowcount if cur.rowcount is not None else 0
+        conn.commit()
+    return deleted

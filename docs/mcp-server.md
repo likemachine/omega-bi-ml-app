@@ -10,8 +10,8 @@
 
 | Режим | Как устанавливается | Зависимости | Доступные инструменты |
 | --- | --- | --- | --- |
-| **Standalone** (независимый) | `pip install "git+https://github.com/likemachine/omega-bi-ml-app.git#subdirectory=omega-bi-mcp"` или `sparse-checkout` папки `omega-bi-mcp/` | Только `fastmcp`, `python-dotenv`, `pydantic` (без `psycopg`, `starlette`, `uvicorn`) | **6 инструментов** работы с OmegaBI (`list_omega_datasources`, `list_omega_data_models`, `get_omega_model_schema`, `list_omega_applications`, `list_omega_dashboards`, `delete_omega_dashboard`). |
-| **Full** (полный монорепозиторий) | Полный `git clone` репозитория, запуск с `PYTHONPATH=.:omega-bi-mcp` | Полный набор (`requirements.txt` из корня) | Все **6 инструментов OmegaBI** + **2 AutoML-инструмента** (`ensure_ml_tables`, `run_ml_and_build_dashboard`). |
+| **Standalone** (независимый) | `pip install "git+https://github.com/likemachine/omega-bi-ml-app.git#subdirectory=omega-bi-mcp"` или `sparse-checkout` папки `omega-bi-mcp/` | Только `fastmcp`, `python-dotenv`, `pydantic` (без `psycopg`, `starlette`, `uvicorn`) | **11 инструментов** работы с OmegaBI и построения нативных графиков (`list_omega_datasources`, `list_omega_data_models`, `get_omega_model_schema`, `list_omega_applications`, `list_omega_dashboards`, `get_omega_dashboard_widgets`, `list_omega_chart_types`, `create_omega_dashboard`, `add_omega_chart_widget`, `create_omega_chart_dashboard`, `delete_omega_dashboard`). |
+| **Full** (полный монорепозиторий) | Полный `git clone` репозитория, запуск с `PYTHONPATH=.:omega-bi-mcp` | Полный набор (`requirements.txt` из корня) | Все **11 инструментов OmegaBI** + **2 AutoML-инструмента** (`ensure_ml_tables`, `run_ml_and_build_dashboard`). |
 
 ---
 
@@ -143,7 +143,64 @@
 
 ---
 
-### 6. `delete_omega_dashboard` *(Standalone & Full)*
+### 6. `get_omega_dashboard_widgets` *(Standalone & Full)*
+Возвращает список виджетов, уже размещённых на дашборде (`guid`, `name`, `type`, `group_type`, `template`, `desktop`-позиция на 36-колоночной сетке).
+
+- **Параметры:** `dashboard_guid: str`.
+- **Что вызывает в OmegaBI:** `GET /gateway/service-widgets/api/widgets/dashboard/{dashboard_guid}`.
+
+---
+
+### 7. `list_omega_chart_types` *(Standalone & Full)*
+Возвращает каталог всех **14 нативных типов виджетов OmegaBI 3.3**, доступных в MCP:
+
+| `chart_type` | Шаблон OmegaBI | Назначение |
+| --- | --- | --- |
+| `column` | `XY_column` / `XY_column_with_dates` | Вертикальная столбчатая диаграмма (1 или несколько серий) |
+| `bar` | `XY_horizontal` | Горизонтальная столбчатая (важность признаков, рейтинги) |
+| `line` | `XY_line` / `XY_line_with_dates` | Линейный график (временные ряды, Факт vs Прогноз) |
+| `area` | `XY_area` / `XY_area_with_dates` | График с областями |
+| `combo` | `XY_columnLine` / `XY_columnLineDates` | Комбинированный: столбцы + линия (`y_field` + `y2_field`) |
+| `stacked_column` | `XY_column` (`stacked=true`) | Столбчатая с накоплением (`y_fields`) |
+| `scatter` | `XY_bubble` | Точечная диаграмма рассеяния (`x_field`, `y_field`) |
+| `bubble` | `XY_bubble` | Пузырьковая диаграмма (2D PCA кластеры + `size_field`, `label_field`) |
+| `heatmap` | `XY_heatMap` | Тепловая карта (Confusion Matrix, корреляции, простои) |
+| `pie` | `Pie_base` | Круговая диаграмма |
+| `donut` | `Pie_donut` | Кольцевая диаграмма (доли кластеров и классов) |
+| `gauge` | `Gauge_gradientFillAndCentralLabel` | Индикатор-спидометр KPI (`min_val`, `max_val`) |
+| `table` | `DevExTable_base` | Интерактивная таблица DevExtreme с сортировкой и пагинацией |
+| `card` | `CustomCard_base` | Текстовая / HTML-карточка |
+
+---
+
+### 8. `create_omega_dashboard` *(Standalone & Full)*
+Создаёт пустой дашборд в указанном приложении OmegaBI (при отсутствии приложения создаёт его автоматически).
+
+- **Параметры:** `name: str`, `description: str = ""`, `app_name: str = "AI ML Dashboards"`.
+- **Формат ответа:** `{"dashboard_guid": "...", "name": "...", "app_guid": "...", "app_name": "...", "url": "..."}`.
+
+---
+
+### 9. `add_omega_chart_widget` *(Standalone & Full)*
+Добавляет (или заменяет через `replace_widget_guid`) один нативный интерактивный график на существующий дашборд OmegaBI.
+
+Поддерживает **3 источника данных**:
+1. **`data_rows: list[dict]`** — готовые строки данных, автоматически кодируемые в упорядоченный Trino SQL AST (`mode="SQL"`, с `CAST(... AS DOUBLE)`). Работает мгновенно без ETL.
+2. **`table_name`** (таблица из модели данных OmegaBI, `mode="LITE"`) — нативный запрос с `aggregation` (`avg`, `sum`, `count`, `min`, `max`), `where_filters`, `order_by`, `limit`.
+3. **`table_name` + `external_ds_guid`** — живой Trino-запрос напрямую к внешнему источнику PostgreSQL в OmegaBI.
+
+- **Ключевые параметры:** `dashboard_guid`, `chart_type`, `name`, `x_field`, `y_field`, `y_fields`, `y2_field`, `value_field`, `size_field`, `label_field`, `columns`, `series_names`, `data_rows`, `table_name`, `external_ds_guid`, `external_schema`, `aggregation`, `where_filters`, `order_by`, `limit`, `x_is_date`, `min_val`, `max_val`, `html_text`, `x`, `y`, `width`, `height`, `model_guid`, `replace_widget_guid`.
+
+---
+
+### 10. `create_omega_chart_dashboard` *(Standalone & Full)*
+Создаёт новый (или полностью обновляет существующий через `existing_dashboard_guid`) многовиджетный дашборд за одну транзакцию `block → PATCH /api/widgets/batch → unblock`. Если у виджетов не заданы `x`/`y`, они автоматически раскладываются по 36-колоночной сетке.
+
+- **Параметры:** `title: str`, `widgets: list[dict]`, `description: str = ""`, `app_name: str = "AI ML Dashboards"`, `model_guid: str | None = None`, `existing_dashboard_guid: str | None = None`.
+
+---
+
+### 11. `delete_omega_dashboard` *(Standalone & Full)*
 Удаляет дашборд в OmegaBI по его GUID.
 
 - **Параметры:**
@@ -155,7 +212,7 @@
 
 ---
 
-### 7. `ensure_ml_tables` *(Только в Full-режиме)*
+### 12. `ensure_ml_tables` *(Только в Full-режиме)*
 Лениво создаёт служебные витрины и профильную витрину указанной задачи в целевой базе PostgreSQL (`RESULTS_PG_DSN`), а при заданном `RESULTS_READONLY_ROLE` выдаёт права `SELECT`.
 
 - **Параметры:**
@@ -173,7 +230,7 @@
 
 ---
 
-### 8. `run_ml_and_build_dashboard` *(Только в Full-режиме)*
+### 13. `run_ml_and_build_dashboard` *(Только в Full-режиме)*
 Выполняет **полный end-to-end цикл**: сканирует схемы `DEFAULT_SOURCE_PG_DSN` (включая авто-JOIN по `pg_constraint`), планирует задачу, извлекает временные признаки и сравнивает модели AutoML, генерирует бизнес-вывод через Ollama, сохраняет результаты в PostgreSQL под новым `run_id` и создаёт (либо обновляет) дашборд в OmegaBI.
 
 - **Параметры:**

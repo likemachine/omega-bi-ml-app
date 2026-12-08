@@ -1,9 +1,10 @@
-"""OmegaBI Release 3.3.0 REST API client (supports HTTPS + SSH tunnel Host override)."""
+"""OmegaBI Release 3.3.0 REST API client with native chart builders (amCharts 4 & DevExtreme)."""
 
 from __future__ import annotations
 
 import http.client
 import json
+import math
 import ssl
 import uuid
 from typing import Any
@@ -14,6 +15,225 @@ from omega_bi_mcp.config import Settings
 
 class OmegaClientError(RuntimeError):
     """Raised when an OmegaBI API request fails."""
+
+
+# Official OmegaBI Release 3.3.0 chart types supported for BI & ML dashboards
+CHART_TYPE_CATALOG: dict[str, dict[str, Any]] = {
+    "column": {
+        "omega_type": "XY",
+        "group_type": "XY_Column",
+        "template": "XY_column",
+        "date_template": "XY_column_with_dates",
+        "title_ru": "Столбчатая диаграмма (вертикальная)",
+        "description": "Сравнение категорий, метрик AutoML, показателей по объектам или периодам. Поддерживает 1 или несколько серий (y_fields).",
+        "required_fields": ["x_field", "y_field (или y_fields)"],
+        "optional_fields": ["x_is_date", "series_names", "aggregation", "order_by", "limit"],
+    },
+    "bar": {
+        "omega_type": "XY",
+        "group_type": "XY_Column",
+        "template": "XY_horizontal",
+        "title_ru": "Горизонтальная столбчатая диаграмма",
+        "description": "Рейтинги и важность факторов модели (Feature Importance) с длинными подписями категорий.",
+        "required_fields": ["x_field (или category_field)", "y_field (или value_field)"],
+        "optional_fields": ["series_names", "aggregation", "order_by", "limit"],
+    },
+    "line": {
+        "omega_type": "XY",
+        "group_type": "XY_Line",
+        "template": "XY_line",
+        "date_template": "XY_line_with_dates",
+        "title_ru": "Линейный график",
+        "description": "Временные ряды, тренды, сравнение нескольких линий (например, Факт и Прогноз).",
+        "required_fields": ["x_field", "y_field (или y_fields)"],
+        "optional_fields": ["x_is_date", "series_names", "aggregation", "order_by", "limit"],
+    },
+    "area": {
+        "omega_type": "XY",
+        "group_type": "XY_Area",
+        "template": "XY_area",
+        "date_template": "XY_area_with_dates",
+        "title_ru": "График с областями",
+        "description": "Накопительные тренды, динамика загрузки оборудования и объёмов во времени.",
+        "required_fields": ["x_field", "y_field (или y_fields)"],
+        "optional_fields": ["x_is_date", "series_names", "aggregation", "order_by", "limit"],
+    },
+    "combo": {
+        "omega_type": "XY",
+        "group_type": "XY_Combo",
+        "template": "XY_columnLine",
+        "date_template": "XY_columnLineDates",
+        "title_ru": "Комбинированный график (Столбцы + Линия)",
+        "description": "Сравнение двух рядов на одной оси: столбцы (например, Факт) + линия с точками (Прогноз / План / Тренд).",
+        "required_fields": ["x_field", "y_field (столбцы)", "y2_field (или y_fields из 2 колонок — линия)"],
+        "optional_fields": ["x_is_date", "series_names", "aggregation", "order_by", "limit"],
+    },
+    "stacked_column": {
+        "omega_type": "XY",
+        "group_type": "XY_Column",
+        "template": "XY_column",
+        "title_ru": "Столбчатая диаграмма с накоплением",
+        "description": "Структура нескольких числовых показателей по категориям/сменам/сегментам (передайте y_fields).",
+        "required_fields": ["x_field", "y_fields (список >= 2 числовых колонок)"],
+        "optional_fields": ["series_names", "aggregation", "order_by", "limit"],
+    },
+    "scatter": {
+        "omega_type": "XY",
+        "group_type": "XY_Bubble",
+        "template": "XY_bubble",
+        "title_ru": "Точечная диаграмма (Scatter Plot)",
+        "description": "Диаграмма рассеяния: 2D PCA кластеров, корреляция двух числовых признаков, Факт vs Прогноз.",
+        "required_fields": ["x_field", "y_field"],
+        "optional_fields": ["size_field", "label_field", "limit"],
+    },
+    "bubble": {
+        "omega_type": "XY",
+        "group_type": "XY_Bubble",
+        "template": "XY_bubble",
+        "title_ru": "Пузырьковая диаграмма (Bubble Chart)",
+        "description": "Трёхмерное сравнение точек (X, Y и радиус пузырька по size_field) — идеально для карты кластеров и сегментов.",
+        "required_fields": ["x_field", "y_field", "size_field"],
+        "optional_fields": ["label_field", "limit"],
+    },
+    "heatmap": {
+        "omega_type": "XY",
+        "group_type": "XY_HeatMap",
+        "template": "XY_heatMap",
+        "title_ru": "Тепловая карта (HeatMap)",
+        "description": "Матрица ошибок классификации (Confusion Matrix), матрица корреляций, матрица простоев по часам и дням.",
+        "required_fields": ["x_field", "y_field", "value_field"],
+        "optional_fields": ["aggregation", "limit"],
+    },
+    "pie": {
+        "omega_type": "Pie",
+        "group_type": "Pie",
+        "template": "Pie_base",
+        "title_ru": "Круговая диаграмма",
+        "description": "Доли категорий, классов, статусов оборудования или причин простоев.",
+        "required_fields": ["x_field (или category_field)", "y_field (или value_field)"],
+        "optional_fields": ["aggregation", "order_by", "limit"],
+    },
+    "donut": {
+        "omega_type": "Pie",
+        "group_type": "Pie",
+        "template": "Pie_donut",
+        "title_ru": "Кольцевая диаграмма",
+        "description": "Распределение долей кластеров и баланс классов с аккуратным кольцевым центром.",
+        "required_fields": ["x_field (или category_field)", "y_field (или value_field)"],
+        "optional_fields": ["aggregation", "order_by", "limit"],
+    },
+    "gauge": {
+        "omega_type": "Gauge",
+        "group_type": "Gauge",
+        "template": "Gauge_gradientFillAndCentralLabel",
+        "title_ru": "Индикатор-спидометр (Gauge)",
+        "description": "Визуализация одного KPI на шкале (например, R2 %, Accuracy %, F1 %, OEE %).",
+        "required_fields": ["value_field (или y_field)"],
+        "optional_fields": ["min_val (по умолч. 0)", "max_val (по умолч. 100)"],
+    },
+    "table": {
+        "omega_type": "DevExTable",
+        "group_type": "Table",
+        "template": "DevExTable_base",
+        "title_ru": "Интерактивная таблица (DevExtreme)",
+        "description": "Табличное представление с сортировкой и пагинацией: сравнение моделей, прогнозы, профили кластеров.",
+        "required_fields": ["columns (опционально — по умолчанию все колонки запроса)"],
+        "optional_fields": ["order_by", "limit"],
+    },
+    "card": {
+        "omega_type": "CustomCard",
+        "group_type": "CustomCard",
+        "template": "CustomCard_base",
+        "title_ru": "Текстовая / HTML-карточка",
+        "description": "Текстовый бизнес-вывод LLM, KPI-карточка или поясняющий блок на дашборде.",
+        "required_fields": ["html_text"],
+        "optional_fields": [],
+    },
+}
+
+_VALID_AGGS = {"avg", "sum", "count", "min", "max"}
+
+
+def _is_finite_number(val: Any) -> bool:
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, (int, float)):
+        return math.isfinite(float(val))
+    return False
+
+
+def _sanitize_col_alias(name: str, fallback: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in str(name).strip())
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"{fallback}_{cleaned}" if cleaned else fallback
+    return cleaned
+
+
+def _build_inline_rows_ast(
+    rows: list[dict[str, Any]],
+    columns: list[str] | None = None,
+    max_rows: int = 120,
+) -> tuple[dict[str, Any], list[str], dict[str, str]]:
+    """
+    Convert a list of Python dicts into an order-preserving Trino mo-sql-parsing JSON AST.
+
+    Every numeric column is explicitly cast to DOUBLE so Trino UNION ALL never fails on
+    mixed integer/decimal scales or negative numbers.
+    """
+    sliced = [r for r in rows[:max_rows] if isinstance(r, dict)]
+    if not sliced:
+        raise OmegaClientError("data_rows must contain at least one row object")
+
+    if columns:
+        col_names = [str(c) for c in columns]
+    else:
+        seen: list[str] = []
+        for r in sliced:
+            for k in r.keys():
+                ks = str(k)
+                if ks not in seen:
+                    seen.append(ks)
+        col_names = seen
+
+    if not col_names:
+        raise OmegaClientError("data_rows rows contain no columns")
+
+    col_types: dict[str, str] = {}
+    for c in col_names:
+        vals = [r.get(c) for r in sliced if r.get(c) is not None]
+        if vals and all(_is_finite_number(v) for v in vals):
+            col_types[c] = "number"
+        else:
+            col_types[c] = "string"
+
+    def _cell_ast(val: Any, ctype: str) -> Any:
+        if ctype == "number":
+            num = float(val) if _is_finite_number(val) else 0.0
+            return {"cast": [round(num, 6), {"double": {}}]}
+        return {"literal": "" if val is None else str(val)}
+
+    if len(sliced) == 1:
+        r0 = sliced[0]
+        select_items = [
+            {"name": c, "value": _cell_ast(r0.get(c), col_types[c])}
+            for c in col_names
+        ]
+        query_ast: dict[str, Any] = {"select": select_items}
+        return query_ast, col_names, col_types
+
+    union_branches: list[dict[str, Any]] = []
+    for idx, row in enumerate(sliced, start=1):
+        branch_select: list[dict[str, Any]] = [{"name": "_row_ord", "value": idx}]
+        for c in col_names:
+            branch_select.append({"name": c, "value": _cell_ast(row.get(c), col_types[c])})
+        union_branches.append({"select": branch_select})
+
+    query_ast = {
+        "select": [{"value": c} for c in col_names],
+        "from": {"value": {"union_all": union_branches}, "name": "_src_tbl"},
+        "orderby": [{"value": "_row_ord", "sort": "asc"}],
+    }
+    return query_ast, col_names, col_types
 
 
 class OmegaBIClient:
@@ -135,6 +355,14 @@ class OmegaBIClient:
                 "error": str(exc),
             }
 
+    @staticmethod
+    def list_chart_types() -> list[dict[str, Any]]:
+        """Return catalog of all native OmegaBI chart types supported by this client."""
+        return [
+            {"chart_type": key, **meta}
+            for key, meta in CHART_TYPE_CATALOG.items()
+        ]
+
     def list_datasources(self) -> dict[str, list[dict[str, Any]]]:
         """Return both external datasources and system storages (ETL / DWH)."""
         external = self._api("GET", "/gateway/service-datasources/v2/api/external-datasources")
@@ -182,6 +410,28 @@ class OmegaBIClient:
             or []
         )
 
+    def get_dashboard_widgets(self, dashboard_guid: str) -> list[dict[str, Any]]:
+        """List widgets currently placed on a specific OmegaBI dashboard."""
+        resp = (
+            self._api(
+                "GET",
+                f"/gateway/service-widgets/api/widgets/dashboard/{dashboard_guid}",
+            )
+            or {}
+        )
+        return resp.get("charts", [])
+
+    def get_widget_data(self, widget_guid: str) -> list[dict[str, Any]]:
+        """Execute a saved OmegaBI widget's query and return its raw dataset response."""
+        return (
+            self._api(
+                "POST",
+                "/gateway/service-widgets/api/widgets/data",
+                body={"widget": widget_guid},
+            )
+            or []
+        )
+
     def delete_dashboard(self, dashboard_guid: str) -> dict[str, Any]:
         """Delete an OmegaBI dashboard by GUID."""
         self._api(
@@ -214,6 +464,7 @@ class OmegaBIClient:
         task_guid = (etl_task_guid or self.settings.omega_etl_task_guid or "").strip()
         if not task_guid:
             return {"triggered": False, "reason": "OMEGA_ETL_TASK_GUID not configured"}
+        last_err = ""
         for path in (
             f"/gateway/service-etl-middleware/api/etl-tasks/{task_guid}/launch",
             f"/gateway/service-etl-middleware/api/etl-tasks/{task_guid}/run",
@@ -226,7 +477,7 @@ class OmegaBIClient:
         return {"triggered": False, "task_guid": task_guid, "error": last_err}
 
     def ensure_application(self, name: str = "AI ML Dashboards") -> dict[str, Any]:
-        """Find or create the host OmegaBI Application for dynamic ML dashboards."""
+        """Find or create the host OmegaBI Application for dynamic dashboards."""
         apps = self.list_applications()
         for app in apps:
             if app.get("name") == name:
@@ -236,7 +487,7 @@ class OmegaBIClient:
             "/gateway/service-applications-dashboards/api/applications",
             body={
                 "name": name,
-                "description": "Автоматические ML-дашборды (регрессия, классификация, кластеризация)",
+                "description": "Автоматические аналитические и ML-дашборды",
             },
         )
         if created:
@@ -245,6 +496,32 @@ class OmegaBIClient:
             if app.get("name") == name:
                 return app
         raise OmegaClientError(f"Failed to create or locate OmegaBI application '{name}'")
+
+    def create_dashboard(
+        self,
+        name: str,
+        description: str = "",
+        app_name: str = "AI ML Dashboards",
+    ) -> dict[str, Any]:
+        """Create an empty OmegaBI dashboard inside the specified application."""
+        app = self.ensure_application(app_name)
+        dash = self._api(
+            "POST",
+            "/gateway/service-applications-dashboards/api/dashboards",
+            body={
+                "name": name[:120],
+                "description": description[:400],
+                "application": app["guid"],
+            },
+        )
+        dash_guid = dash["guid"]
+        return {
+            "dashboard_guid": dash_guid,
+            "name": dash.get("name", name),
+            "app_guid": app["guid"],
+            "app_name": app.get("name", app_name),
+            "url": f"{self.public_url}/dashboard/{dash_guid}",
+        }
 
     def resolve_model_for_dashboard(
         self, preferred_model_guid: str | None = None
@@ -265,7 +542,6 @@ class OmegaBIClient:
                 names = {t.get("name") for t in detail.get("tables", [])}
                 return detail, ("ml_runs" in names)
 
-        # Check if ETL storage has ml_runs synced via ETL task -> create ml_analytics_model
         etl_objs = self.list_etl_storage_objects()
         obj_by_name = {o.get("name"): o for o in etl_objs}
         if "ml_runs" in obj_by_name and self.settings.omega_etl_storage_guid:
@@ -325,10 +601,10 @@ class OmegaBIClient:
             names = {t.get("name") for t in detail.get("tables", [])}
             return detail, ("ml_runs" in names)
 
-        raise OmegaClientError("No Data Models found in OmegaBI realm 'students'")
+        raise OmegaClientError("No Data Models found in current OmegaBI realm")
 
-    def _pick_dummy_field_binding(self, model_detail: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Pick an existing table + varchar/any field on the resolved model for static CustomCard queries."""
+    def _pick_carrier_binding(self, model_detail: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Pick an existing table + field on the resolved model required by service-widgets RBAC lookup."""
         tables = model_detail.get("tables", [])
         if not tables:
             raise OmegaClientError("Resolved Data Model contains no tables")
@@ -336,8 +612,305 @@ class OmegaBIClient:
         fields = tbl.get("fields", [])
         if not fields:
             raise OmegaClientError("Resolved Data Model table contains no fields")
-        chosen = next((f for f in fields if "char" in f.get("type", "") or "text" in f.get("type", "")), fields[0])
+        chosen = next(
+            (f for f in fields if "char" in str(f.get("type", "")).lower() or "text" in str(f.get("type", "")).lower()),
+            fields[0],
+        )
         return tbl, chosen
+
+    @staticmethod
+    def _make_breakpoints(pos: dict[str, int]) -> dict[str, dict[str, int]]:
+        return {
+            "desktop": dict(pos),
+            "tablet": {
+                "x": min(pos["x"], 12),
+                "y": pos["y"],
+                "width": min(24, pos["width"]),
+                "height": pos["height"],
+            },
+            "mobile": {"x": 0, "y": pos["y"], "width": 12, "height": pos["height"]},
+        }
+
+    def _build_query_block(
+        self,
+        model_detail: dict[str, Any],
+        *,
+        data_rows: list[dict[str, Any]] | None = None,
+        table_name: str | None = None,
+        external_ds_guid: str | None = None,
+        external_schema: str = "public",
+        select_cols: list[str] | None = None,
+        agg_cols: dict[str, str] | None = None,
+        group_by_cols: list[str] | None = None,
+        where_filters: list[dict[str, Any]] | None = None,
+        order_by: dict[str, str] | None = None,
+        limit: int | None = None,
+    ) -> tuple[dict[str, Any], list[str], dict[str, str], bool]:
+        """
+        Build a valid OmegaBI queries[0] entry supporting 3 data backends:
+        1. Inline rows (Trino VALUES/UNION ALL AST, mode='SQL') — works without ETL!
+        2. External datasource table via Trino (mode='SQL') — direct live PostgreSQL!
+        3. Native Data Model table (mode='LITE') — standard OmegaBI model query!
+
+        Returns (query_entry, resolved_columns, col_types, use_direct_query).
+        """
+        ds_guid = model_detail["datasource"]
+        dm_guid = model_detail["guid"]
+        carrier_tbl, carrier_fld = self._pick_carrier_binding(model_detail)
+        agg_map = agg_cols or {}
+
+        # --- Backend 1: Inline data_rows via Trino AST ---
+        if data_rows is not None:
+            q_ast, resolved_cols, col_types = _build_inline_rows_ast(data_rows, columns=select_cols)
+            entry = {
+                "_id": 1,
+                "mode": "SQL",
+                "tables": [carrier_tbl["guid"]],
+                "fields": [carrier_fld["guid"]],
+                "query": q_ast,
+                "query_ui_options": {
+                    "excludeSystemFields": True,
+                    "fields": [carrier_fld["guid"]],
+                    "groupingCols": [],
+                    "havingConditions": [{"boolOperation": "and", "id": str(uuid.uuid4()), "items": []}],
+                    "isDistinct": False,
+                    "isGroupOthers": False,
+                    "isLimit": False,
+                    "joins": [],
+                    "limitValue": 0,
+                    "objects": [carrier_tbl["guid"]],
+                    "orderingCols": [],
+                    "pickedCols": [],
+                    "query": q_ast,
+                    "queryDbType": "TRINO",
+                    "queryDmGuid": dm_guid,
+                    "queryDsGuid": ds_guid,
+                    "queryId": None,
+                    "queryIsCustom": True,
+                    "querySchemaGuid": self.settings.omega_etl_schema_guid,
+                    "queryTableMode": None,
+                    "queryTargetName": "",
+                    "queryTargetPresentationName": "",
+                    "queryType": "query",
+                    "queryUseDirect": False,
+                    "relations": [],
+                    "targetQuery": q_ast,
+                    "whereConditions": [{"boolOperation": "and", "id": str(uuid.uuid4()), "items": []}],
+                },
+            }
+            return entry, resolved_cols, col_types, False
+
+        # --- Backend 2: Live external datasource table via Trino ---
+        if external_ds_guid and table_name:
+            if "." in table_name:
+                sch, tbl_only = table_name.split(".", 1)
+            else:
+                sch, tbl_only = external_schema or "public", table_name
+            if not select_cols:
+                raise OmegaClientError("select_cols (or x_field/y_field) required for external datasource query")
+
+            select_items: list[dict[str, Any]] = []
+            for col in select_cols:
+                qual = f"{sch}.{tbl_only}.{col}"
+                agg = agg_map.get(col, "").lower()
+                if agg in _VALID_AGGS:
+                    select_items.append({"name": col, "value": {agg: qual}})
+                else:
+                    select_items.append({"name": col, "value": qual})
+
+            q_ast = {
+                "from": f"{external_ds_guid}.{sch}.{tbl_only}",
+                "select": select_items,
+            }
+            if group_by_cols:
+                q_ast["groupby"] = [{"value": f"{sch}.{tbl_only}.{c}"} for c in group_by_cols]
+            if where_filters:
+                q_ast["where"] = {
+                    "and": [
+                        {f.get("op", "="): [f"{sch}.{tbl_only}.{f['col']}", f["val"]]}
+                        for f in where_filters
+                        if f.get("col")
+                    ]
+                }
+            if order_by and order_by.get("field"):
+                q_ast["orderby"] = [{"value": order_by["field"], "sort": order_by.get("sort", "desc")}]
+            if limit and int(limit) > 0:
+                q_ast["limit"] = int(limit)
+
+            col_types = {c: ("number" if c in agg_map else "string") for c in select_cols}
+            entry = {
+                "_id": 1,
+                "mode": "SQL",
+                "tables": [carrier_tbl["guid"]],
+                "fields": [carrier_fld["guid"]],
+                "query": q_ast,
+                "query_ui_options": {
+                    "excludeSystemFields": True,
+                    "fields": [carrier_fld["guid"]],
+                    "groupingCols": [],
+                    "havingConditions": [{"boolOperation": "and", "id": str(uuid.uuid4()), "items": []}],
+                    "isDistinct": False,
+                    "isGroupOthers": False,
+                    "isLimit": bool(limit),
+                    "joins": [],
+                    "limitValue": int(limit or 0),
+                    "objects": [carrier_tbl["guid"]],
+                    "orderingCols": [],
+                    "pickedCols": [],
+                    "query": q_ast,
+                    "queryDbType": "TRINO",
+                    "queryDmGuid": dm_guid,
+                    "queryDsGuid": ds_guid,
+                    "queryId": None,
+                    "queryIsCustom": True,
+                    "querySchemaGuid": self.settings.omega_etl_schema_guid,
+                    "queryTableMode": None,
+                    "queryTargetName": "",
+                    "queryTargetPresentationName": "",
+                    "queryType": "query",
+                    "queryUseDirect": False,
+                    "relations": [],
+                    "targetQuery": q_ast,
+                    "whereConditions": [{"boolOperation": "and", "id": str(uuid.uuid4()), "items": []}],
+                },
+            }
+            return entry, list(select_cols), col_types, False
+
+        # --- Backend 3: Native Data Model table (mode='LITE') ---
+        if not table_name:
+            raise OmegaClientError("Provide either 'data_rows' or 'table_name' to build a chart widget")
+
+        bare_tbl = table_name.split(".", 1)[-1]
+        tbl_meta = next(
+            (t for t in model_detail.get("tables", []) if t.get("name") == bare_tbl or f"{t.get('schema')}.{t.get('name')}" == table_name),
+            None,
+        )
+        if not tbl_meta:
+            available = [t.get("name") for t in model_detail.get("tables", [])]
+            raise OmegaClientError(f"Table '{table_name}' not found in model '{model_detail.get('name')}'. Available: {available}")
+
+        fields_by_name = {f["name"]: f for f in tbl_meta.get("fields", [])}
+        chosen_cols = list(select_cols) if select_cols else list(fields_by_name.keys())[:10]
+        missing = [c for c in chosen_cols if c not in fields_by_name]
+        if missing:
+            raise OmegaClientError(f"Columns {missing} not found in table '{tbl_meta['name']}'. Available: {list(fields_by_name.keys())}")
+
+        sch = tbl_meta.get("schema") or "public"
+        tname = tbl_meta["name"]
+        qualified_from = f"{ds_guid}.{sch}.{tname}"
+
+        select_items = []
+        picked_cols = []
+        grouping_ui = []
+        col_id_map: dict[str, str] = {}
+        col_types = {}
+
+        for col in chosen_cols:
+            fmeta = fields_by_name[col]
+            cid = str(uuid.uuid4())
+            col_id_map[col] = cid
+            ftype = str(fmeta.get("type", "varchar")).lower()
+            is_num = any(k in ftype for k in ("int", "double", "float", "numeric", "decimal", "real"))
+            col_types[col] = "number" if (is_num or col in agg_map) else ("datetime" if "date" in ftype or "time" in ftype else "string")
+
+            qual = f"{sch}.{tname}.{col}"
+            agg = agg_map.get(col, "").lower()
+            if agg in _VALID_AGGS:
+                select_items.append({"name": col, "value": {agg: qual}})
+                grouping_ui.append({"id": cid, "isField": False, "type": agg})
+            else:
+                select_items.append({"name": col, "value": qual})
+                if group_by_cols and col in group_by_cols:
+                    grouping_ui.append({"id": cid, "isField": False, "type": "group"})
+
+            picked_cols.append(
+                {
+                    "alias": col,
+                    "id": cid,
+                    "presentation_alias": fmeta.get("presentation_name") or col,
+                    "type": "field",
+                    "field": {
+                        "guid": fmeta["guid"],
+                        "name": col,
+                        "presentation_name": fmeta.get("presentation_name") or col,
+                        "type": fmeta.get("type", "varchar"),
+                        "object_guid": tbl_meta["guid"],
+                        "is_nullable": fmeta.get("is_nullable", True),
+                        "is_primary_key": fmeta.get("is_primary_key", False),
+                        "is_index": fmeta.get("is_index", False),
+                    },
+                }
+            )
+
+        q_ast = {"from": qualified_from, "select": select_items}
+        if group_by_cols:
+            q_ast["groupby"] = [{"value": f"{sch}.{tname}.{c}"} for c in group_by_cols if c in fields_by_name]
+
+        where_ui_items: list[dict[str, Any]] = []
+        if where_filters:
+            where_clauses = []
+            for f in where_filters:
+                col = f.get("col")
+                if not col:
+                    continue
+                op = f.get("op", "=")
+                val = f.get("val")
+                where_clauses.append({op: [f"{sch}.{tname}.{col}", val]})
+                where_ui_items.append({"id": str(uuid.uuid4()), "col": f"{sch}.{tname}.{col}", "op": op, "val": val})
+            if where_clauses:
+                q_ast["where"] = {"and": where_clauses}
+
+        ordering_ui: list[dict[str, Any]] = []
+        if order_by and order_by.get("field"):
+            ob_field = order_by["field"]
+            ob_sort = order_by.get("sort", "desc")
+            q_ast["orderby"] = [{"value": ob_field, "sort": ob_sort}]
+            if ob_field in col_id_map:
+                ordering_ui.append({"id": col_id_map[ob_field], "isField": False, "order": 0, "type": ob_sort})
+
+        if limit and int(limit) > 0:
+            q_ast["limit"] = int(limit)
+
+        field_guids = [fields_by_name[c]["guid"] for c in chosen_cols]
+        entry = {
+            "_id": 1,
+            "mode": "LITE",
+            "tables": [tbl_meta["guid"]],
+            "fields": field_guids,
+            "query": q_ast,
+            "query_ui_options": {
+                "excludeSystemFields": True,
+                "fields": field_guids,
+                "groupOthersCategory": None,
+                "groupOthersSort": "END",
+                "groupingCols": grouping_ui,
+                "havingConditions": [{"boolOperation": "and", "id": str(uuid.uuid4()), "items": []}],
+                "isDistinct": False,
+                "isGroupOthers": False,
+                "isLimit": bool(limit),
+                "joins": [],
+                "limitValue": int(limit or 0),
+                "objects": [tbl_meta["guid"]],
+                "orderingCols": ordering_ui,
+                "pickedCols": picked_cols,
+                "query": q_ast,
+                "queryDbType": "TRINO",
+                "queryDmGuid": dm_guid,
+                "queryDsGuid": ds_guid,
+                "queryId": None,
+                "queryIsCustom": False,
+                "querySchemaGuid": self.settings.omega_etl_schema_guid,
+                "queryTableMode": None,
+                "queryTargetName": "",
+                "queryTargetPresentationName": "",
+                "queryType": "query",
+                "queryUseDirect": False,
+                "relations": [],
+                "targetQuery": q_ast,
+                "whereConditions": [{"boolOperation": "and", "id": str(uuid.uuid4()), "items": where_ui_items}],
+            },
+        }
+        return entry, chosen_cols, col_types, False
 
     def _build_custom_card_widget(
         self,
@@ -349,12 +922,13 @@ class OmegaBIClient:
         bound_table: dict[str, Any] | None = None,
         bound_field: dict[str, Any] | None = None,
         where_run_id: str | None = None,
+        show_name: bool = False,
     ) -> dict[str, Any]:
         """Construct an OmegaBI CustomCard_base widget matching Release 3.3.0 schema."""
         tbl = bound_table
         fld = bound_field
         if tbl is None or fld is None:
-            tbl, fld = self._pick_dummy_field_binding(model_detail)
+            tbl, fld = self._pick_carrier_binding(model_detail)
 
         ds_guid = model_detail["datasource"]
         schema_name = tbl.get("schema") or "public"
@@ -390,15 +964,11 @@ class OmegaBIClient:
             "datasource": ds_guid,
             "is_exclude": False,
             "preview": "",
-            "show_name": False,
+            "show_name": show_name,
             "drill_down_levels": [],
             "use_direct_query": False,
             "description": None,
-            "breakpoints": {
-                "desktop": dict(pos),
-                "tablet": {"x": pos["x"], "y": pos["y"], "width": min(24, pos["width"]), "height": pos["height"]},
-                "mobile": {"x": 0, "y": pos["y"], "width": 12, "height": pos["height"]},
-            },
+            "breakpoints": self._make_breakpoints(pos),
             "settings": {
                 "drillDownAreas": [],
                 "groupType": "CustomCard",
@@ -421,9 +991,7 @@ class OmegaBIClient:
                         "groupOthersCategory": None,
                         "groupOthersSort": "END",
                         "groupingCols": [],
-                        "havingConditions": [
-                            {"boolOperation": "and", "id": str(uuid.uuid4()), "items": []}
-                        ],
+                        "havingConditions": [{"boolOperation": "and", "id": str(uuid.uuid4()), "items": []}],
                         "isDistinct": False,
                         "isGroupOthers": False,
                         "isLimit": True,
@@ -463,272 +1031,766 @@ class OmegaBIClient:
                         "queryUseDirect": False,
                         "relations": [],
                         "targetQuery": query_obj,
-                        "whereConditions": [
-                            {"boolOperation": "and", "id": str(uuid.uuid4()), "items": where_items}
-                        ],
+                        "whereConditions": [{"boolOperation": "and", "id": str(uuid.uuid4()), "items": where_items}],
                     },
                 }
             ],
         }
 
-    def _build_xy_column_widget(
+    def build_chart_widget(
         self,
         dashboard_guid: str,
         model_detail: dict[str, Any],
-        tbl: dict[str, Any],
-        x_field: dict[str, Any],
-        y_field: dict[str, Any],
-        name: str,
-        pos: dict[str, int],
-        run_id: str,
+        spec: dict[str, Any],
     ) -> dict[str, Any]:
-        """Build a live-SQL categorical XY Column chart filtered by run_id."""
-        ds_guid = model_detail["datasource"]
-        schema_name = tbl.get("schema") or "public"
-        tbl_name = tbl["name"]
-        xf = x_field["name"]
-        yf = y_field["name"]
-        qualified_from = f"{ds_guid}.{schema_name}.{tbl_name}"
+        """
+        Build any supported native OmegaBI Release 3.3.0 chart widget from a unified spec.
 
-        query_obj = {
-            "from": qualified_from,
-            "select": [
-                {"name": xf, "value": f"{schema_name}.{tbl_name}.{xf}"},
-                {"name": yf, "value": {"avg": f"{schema_name}.{tbl_name}.{yf}"}},
-            ],
-            "groupby": [{"value": f"{schema_name}.{tbl_name}.{xf}"}],
-            "orderby": [{"sort": "desc", "value": yf}],
-            "where": {"and": [{"=": [f"{schema_name}.{tbl_name}.run_id", run_id]}]},
+        Supports: column, bar, line, area, combo, stacked_column, scatter, bubble,
+        heatmap, pie, donut, gauge, table, card.
+        """
+        ctype = str(spec.get("chart_type") or "column").strip().lower()
+        if ctype not in CHART_TYPE_CATALOG:
+            raise OmegaClientError(
+                f"Unsupported chart_type '{ctype}'. Supported: {list(CHART_TYPE_CATALOG.keys())}"
+            )
+
+        name = str(spec.get("name") or spec.get("title") or CHART_TYPE_CATALOG[ctype]["title_ru"])
+        pos = {
+            "x": int(spec.get("x", 0)),
+            "y": int(spec.get("y", 0)),
+            "width": int(spec.get("width", 18)),
+            "height": int(spec.get("height", 10)),
         }
-        x_id = str(uuid.uuid4())
-        y_id = str(uuid.uuid4())
+        show_name = bool(spec.get("show_name", ctype != "card"))
+
+        if ctype == "card":
+            html_text = str(spec.get("html_text") or spec.get("text") or f"<div>{name}</div>")
+            return self._build_custom_card_widget(
+                dashboard_guid=dashboard_guid,
+                model_detail=model_detail,
+                name=name,
+                html_text=html_text,
+                pos=pos,
+                show_name=show_name,
+            )
+
+        data_rows = spec.get("data_rows")
+        table_name = spec.get("table_name")
+        external_ds_guid = spec.get("external_ds_guid")
+        external_schema = str(spec.get("external_schema") or "public")
+        where_filters = spec.get("where_filters")
+        order_by = spec.get("order_by")
+        limit = spec.get("limit")
+        agg_raw = str(spec.get("aggregation") or "").strip().lower()
+        x_is_date = bool(spec.get("x_is_date", False))
+
+        x_field = spec.get("x_field") or spec.get("category_field")
+        y_field = spec.get("y_field") or spec.get("value_field")
+        y_fields_in = spec.get("y_fields") or []
+        y2_field = spec.get("y2_field")
+        value_field = spec.get("value_field") or y_field
+        size_field = spec.get("size_field")
+        label_field = spec.get("label_field")
+        series_names: list[str] = list(spec.get("series_names") or [])
+
+        # Determine which columns must be selected & how to aggregate when querying a table
+        select_cols: list[str] = []
+        agg_cols: dict[str, str] = {}
+        group_by_cols: list[str] = []
+
+        def _add_col(c: str | None) -> None:
+            if c and c not in select_cols:
+                select_cols.append(c)
+
+        if ctype == "table":
+            if spec.get("columns"):
+                select_cols = [str(c) for c in spec["columns"]]
+            elif data_rows and isinstance(data_rows, list) and data_rows:
+                select_cols = [str(k) for k in data_rows[0].keys()]
+        elif ctype == "gauge":
+            vf = value_field or "value"
+            _add_col(vf)
+            if not data_rows and agg_raw in _VALID_AGGS:
+                agg_cols[vf] = agg_raw
+        elif ctype in ("pie", "donut", "bar"):
+            xf = x_field or "category"
+            yf = value_field or "value"
+            _add_col(xf)
+            _add_col(yf)
+            if not data_rows and agg_raw in _VALID_AGGS:
+                group_by_cols = [xf]
+                agg_cols[yf] = agg_raw
+        elif ctype == "heatmap":
+            xf = x_field or "x"
+            yf = spec.get("y_field") or "y"
+            vf = spec.get("value_field") or "value"
+            _add_col(xf)
+            _add_col(yf)
+            _add_col(vf)
+            if not data_rows and agg_raw in _VALID_AGGS:
+                group_by_cols = [xf, yf]
+                agg_cols[vf] = agg_raw
+        elif ctype in ("scatter", "bubble"):
+            xf = x_field or "x"
+            yf = spec.get("y_field") or "y"
+            _add_col(xf)
+            _add_col(yf)
+            if size_field:
+                _add_col(size_field)
+            if label_field:
+                _add_col(label_field)
+        elif ctype == "combo":
+            xf = x_field or "category"
+            y_list = list(y_fields_in) if y_fields_in else [c for c in (y_field, y2_field) if c]
+            if len(y_list) < 2:
+                raise OmegaClientError("chart_type='combo' requires 'y_field' and 'y2_field' (or 2 items in 'y_fields')")
+            _add_col(xf)
+            for yc in y_list:
+                _add_col(yc)
+            if not data_rows and agg_raw in _VALID_AGGS:
+                group_by_cols = [xf]
+                for yc in y_list:
+                    agg_cols[yc] = agg_raw
+        else:  # column, line, area, stacked_column
+            xf = x_field or "category"
+            y_list = list(y_fields_in) if y_fields_in else ([y_field] if y_field else [])
+            if not y_list:
+                raise OmegaClientError(f"chart_type='{ctype}' requires 'y_field' or 'y_fields'")
+            _add_col(xf)
+            for yc in y_list:
+                _add_col(yc)
+            if not data_rows and agg_raw in _VALID_AGGS:
+                group_by_cols = [xf]
+                for yc in y_list:
+                    agg_cols[yc] = agg_raw
+
+        # Auto-ensure bubble/scatter has a constant size column if inline data omitted size_field
+        effective_rows = data_rows
+        if ctype in ("scatter", "bubble") and effective_rows is not None and not size_field:
+            size_field = "_size"
+            effective_rows = [{**r, "_size": 10.0} for r in effective_rows]
+            _add_col("_size")
+
+        query_entry, resolved_cols, col_types, use_direct = self._build_query_block(
+            model_detail,
+            data_rows=effective_rows,
+            table_name=table_name,
+            external_ds_guid=external_ds_guid,
+            external_schema=external_schema,
+            select_cols=select_cols or None,
+            agg_cols=agg_cols,
+            group_by_cols=group_by_cols,
+            where_filters=where_filters,
+            order_by=order_by,
+            limit=limit,
+        )
+
+        # Build chart-specific OmegaBI Release 3.3.0 settings
+        settings_obj = self._build_chart_settings(
+            ctype=ctype,
+            spec=spec,
+            resolved_cols=resolved_cols,
+            col_types=col_types,
+            x_field=x_field,
+            y_field=y_field,
+            y_fields_in=y_fields_in,
+            y2_field=y2_field,
+            value_field=value_field,
+            size_field=size_field,
+            label_field=label_field,
+            series_names=series_names,
+            x_is_date=x_is_date,
+        )
+
         return {
             "guid": str(uuid.uuid4()),
             "name": name,
             "dashboard": dashboard_guid,
             "data_model": model_detail["guid"],
-            "datasource": ds_guid,
+            "datasource": model_detail["datasource"],
             "is_exclude": False,
             "preview": "",
-            "show_name": True,
+            "show_name": show_name,
             "drill_down_levels": [],
-            "use_direct_query": True,
-            "description": None,
-            "breakpoints": {
-                "desktop": dict(pos),
-                "tablet": {"x": pos["x"], "y": pos["y"], "width": min(24, pos["width"]), "height": pos["height"]},
-                "mobile": {"x": 0, "y": pos["y"], "width": 12, "height": pos["height"]},
-            },
-            "settings": {
+            "use_direct_query": use_direct,
+            "description": spec.get("description"),
+            "breakpoints": self._make_breakpoints(pos),
+            "settings": settings_obj,
+            "queries": [query_entry],
+        }
+
+    @staticmethod
+    def _build_chart_settings(
+        *,
+        ctype: str,
+        spec: dict[str, Any],
+        resolved_cols: list[str],
+        col_types: dict[str, str],
+        x_field: str | None,
+        y_field: str | None,
+        y_fields_in: list[str],
+        y2_field: str | None,
+        value_field: str | None,
+        size_field: str | None,
+        label_field: str | None,
+        series_names: list[str],
+        x_is_date: bool,
+    ) -> dict[str, Any]:
+        """Generate verified amCharts 4 / DevExtreme settings matching OmegaBI useChartTemplatesStore."""
+        base_axis_labels = {
+            "template": {
+                "type": "AxisLabel",
+                "valign": "top",
+                "maxWidth": 150,
+                "autoRotate": True,
+                "truncate": True,
+                "wrap": False,
+            }
+        }
+
+        if ctype == "bar":
+            xf = x_field or resolved_cols[0]
+            yf = value_field or resolved_cols[min(1, len(resolved_cols) - 1)]
+            sname = series_names[0] if series_names else yf
+            return {
+                "crossFilterFields": [{"field": "categoryY", "type": "where"}],
                 "drillDownAreas": [],
                 "groupType": "XY_Column",
-                "template": "XY_column_simple",
+                "template": "XY_horizontal",
                 "themes": ["system"],
                 "type": "XY",
                 "mapping": [
-                    {"alias": xf, "mappingType": "categoryX", "order": 0},
-                    {"alias": yf, "mappingType": "valueY", "order": 0},
+                    {"alias": xf, "mappingType": "categoryY", "order": 0},
+                    {"alias": yf, "mappingType": "valueX", "order": 0},
                 ],
                 "series": [
                     {
                         "type": "ColumnSeries",
-                        "name": yf,
-                        "dataFields": {"categoryX": xf, "valueY": yf},
+                        "name": sname,
+                        "dataFields": {"categoryY": xf, "valueX": yf},
+                        "sequencedInterpolation": True,
+                        "sequencedInterpolationDelay": 80,
                         "columns": {
                             "template": {
                                 "type": "Column",
-                                "colorsList": "FROM_THEME",
                                 "fillType": "SEQUENTIAL_COLORS",
-                                "tooltipText": "{categoryX}: {valueY}",
+                                "colorsListType": "FROM_THEME",
+                                "tooltipText": "{categoryY}: {valueX}",
                             }
                         },
                     }
                 ],
-                "xAxes": [{"type": "CategoryAxis", "renderer": {"minGridDistance": 20}}],
-                "yAxes": [{"type": "ValueAxis", "min": 0}],
-            },
-            "queries": [
-                {
-                    "_id": 1,
-                    "mode": "LITE",
-                    "tables": [tbl["guid"]],
-                    "fields": [x_field["guid"], y_field["guid"]],
-                    "query": query_obj,
-                    "query_ui_options": {
-                        "excludeSystemFields": True,
-                        "fields": [x_field["guid"], y_field["guid"]],
-                        "groupingCols": [
-                            {"id": x_id, "isField": False, "type": "group"},
-                            {"id": y_id, "isField": False, "type": "avg"},
-                        ],
-                        "isDistinct": False,
-                        "isGroupOthers": False,
-                        "isLimit": False,
-                        "joins": [],
-                        "limitValue": 0,
-                        "objects": [tbl["guid"]],
-                        "orderingCols": [{"id": y_id, "isField": False, "order": 0, "type": "desc"}],
-                        "pickedCols": [
-                            {
-                                "alias": xf,
-                                "id": x_id,
-                                "presentation_alias": xf,
-                                "type": "field",
-                                "field": {
-                                    "guid": x_field["guid"],
-                                    "name": xf,
-                                    "presentation_name": xf,
-                                    "type": x_field.get("type", "varchar"),
-                                    "object_guid": tbl["guid"],
-                                },
-                            },
-                            {
-                                "alias": yf,
-                                "id": y_id,
-                                "presentation_alias": yf,
-                                "type": "field",
-                                "field": {
-                                    "guid": y_field["guid"],
-                                    "name": yf,
-                                    "presentation_name": yf,
-                                    "type": y_field.get("type", "double"),
-                                    "object_guid": tbl["guid"],
-                                },
-                            },
-                        ],
-                        "query": query_obj,
-                        "queryDbType": "POSTGRES",
-                        "queryDmGuid": model_detail["guid"],
-                        "queryDsGuid": ds_guid,
-                        "queryIsCustom": False,
-                        "querySchemaGuid": self.settings.omega_etl_schema_guid,
-                        "queryType": "query",
-                        "queryUseDirect": True,
-                        "relations": [],
-                        "targetQuery": query_obj,
-                        "whereConditions": [
-                            {
-                                "boolOperation": "and",
-                                "id": str(uuid.uuid4()),
-                                "items": [
-                                    {
-                                        "id": str(uuid.uuid4()),
-                                        "col": f"{schema_name}.{tbl_name}.run_id",
-                                        "op": "=",
-                                        "val": run_id,
-                                    }
-                                ],
-                            }
-                        ],
+                "xAxes": [{"type": "ValueAxis", "min": 0, "renderer": {"maxLabelPosition": 0.98}}],
+                "yAxes": [
+                    {
+                        "type": "CategoryAxis",
+                        "dataFields": {"category": xf},
+                        "renderer": {
+                            "grid": {"template": {"location": 0, "type": "Grid"}},
+                            "minGridDistance": 20,
+                            "inversed": True,
+                        },
+                    }
+                ],
+            }
+
+        if ctype in ("column", "stacked_column"):
+            xf = x_field or resolved_cols[0]
+            y_list = list(y_fields_in) if y_fields_in else [y_field or resolved_cols[min(1, len(resolved_cols) - 1)]]
+            x_key = "dateX" if x_is_date else "categoryX"
+            template = "XY_column_with_dates" if x_is_date else "XY_column"
+            is_stacked = ctype == "stacked_column"
+            series = []
+            mapping = [{"alias": xf, "mappingType": x_key, "order": 0}]
+            for idx, yc in enumerate(y_list):
+                sname = series_names[idx] if idx < len(series_names) else yc
+                s_obj: dict[str, Any] = {
+                    "type": "ColumnSeries",
+                    "name": sname,
+                    "dataFields": {x_key: xf, "valueY": yc},
+                    "sequencedInterpolation": True,
+                    "sequencedInterpolationDelay": 80,
+                    "columns": {
+                        "template": {
+                            "type": "Column",
+                            "tooltipText": f"{sname} ({{{x_key}}}): {{valueY}}" if len(y_list) > 1 else f"{{{x_key}}}\n{{valueY}}",
+                        }
                     },
                 }
-            ],
+                if len(y_list) == 1:
+                    s_obj["columns"]["template"]["fillType"] = "SEQUENTIAL_COLORS"
+                    s_obj["columns"]["template"]["colorsListType"] = "FROM_THEME"
+                if is_stacked:
+                    s_obj["stacked"] = True
+                series.append(s_obj)
+                mapping.append({"alias": yc, "mappingType": "valueY", "order": idx})
+
+            x_axis: dict[str, Any] = {
+                "type": "DateAxis" if x_is_date else "CategoryAxis",
+                "renderer": {
+                    "grid": {"template": {"location": 0, "type": "Grid"}},
+                    "minGridDistance": 20,
+                    "labels": base_axis_labels,
+                },
+            }
+            if not x_is_date:
+                x_axis["dataFields"] = {"category": xf}
+
+            y_axis: dict[str, Any] = {"type": "ValueAxis", "renderer": {"maxLabelPosition": 0.98}}
+            if spec.get("min_val") is not None:
+                y_axis["min"] = float(spec["min_val"])
+            elif len(y_list) == 1 and not spec.get("allow_negative"):
+                y_axis["min"] = 0
+
+            res: dict[str, Any] = {
+                "crossFilterFields": [{"field": x_key, "type": "where"}],
+                "drillDownAreas": [],
+                "groupType": "XY_Column",
+                "template": template,
+                "themes": ["system"],
+                "type": "XY",
+                "mapping": mapping,
+                "series": series,
+                "xAxes": [x_axis],
+                "yAxes": [y_axis],
+            }
+            if len(y_list) > 1:
+                res["legend"] = {"type": "Legend"}
+            return res
+
+        if ctype in ("line", "area"):
+            xf = x_field or resolved_cols[0]
+            y_list = list(y_fields_in) if y_fields_in else [y_field or resolved_cols[min(1, len(resolved_cols) - 1)]]
+            x_key = "dateX" if x_is_date else "categoryX"
+            if ctype == "area":
+                group_type = "XY_Area"
+                template = "XY_area_with_dates" if x_is_date else "XY_area"
+            else:
+                group_type = "XY_Line"
+                template = "XY_line_with_dates" if x_is_date else "XY_line"
+
+            series = []
+            mapping = [{"alias": xf, "mappingType": x_key, "order": 0}]
+            for idx, yc in enumerate(y_list):
+                sname = series_names[idx] if idx < len(series_names) else yc
+                s_obj = {
+                    "type": "LineSeries",
+                    "name": sname,
+                    "dataFields": {x_key: xf, "valueY": yc},
+                    "strokeWidth": 2.5,
+                    "sequencedInterpolation": True,
+                    "sequencedInterpolationDelay": 80,
+                    "bullets": {
+                        "template": {"type": "Bullet"},
+                        "values": [{"type": "CircleBullet", "tooltipText": f"{sname} ({{{x_key}}}): {{valueY}}"}],
+                    },
+                }
+                if ctype == "area":
+                    s_obj["fillOpacity"] = 0.45
+                series.append(s_obj)
+                mapping.append({"alias": yc, "mappingType": "valueY", "order": idx})
+
+            x_axis = {
+                "type": "DateAxis" if x_is_date else "CategoryAxis",
+                "renderer": {
+                    "grid": {"template": {"location": 0, "type": "Grid"}},
+                    "minGridDistance": 25,
+                    "labels": base_axis_labels,
+                },
+            }
+            if not x_is_date:
+                x_axis["dataFields"] = {"category": xf}
+
+            res = {
+                "crossFilterFields": [{"field": x_key, "type": "where"}],
+                "drillDownAreas": [],
+                "groupType": group_type,
+                "template": template,
+                "themes": ["system"],
+                "type": "XY",
+                "mapping": mapping,
+                "series": series,
+                "xAxes": [x_axis],
+                "yAxes": [{"type": "ValueAxis", "renderer": {"maxLabelPosition": 0.98}}],
+            }
+            if len(y_list) > 1:
+                res["legend"] = {"type": "Legend"}
+            return res
+
+        if ctype == "combo":
+            xf = x_field or resolved_cols[0]
+            y_list = list(y_fields_in) if y_fields_in else [c for c in (y_field, y2_field) if c]
+            y1, y2 = y_list[0], y_list[1]
+            s1_name = series_names[0] if len(series_names) > 0 else y1
+            s2_name = series_names[1] if len(series_names) > 1 else y2
+            x_key = "dateX" if x_is_date else "categoryX"
+            template = "XY_columnLineDates" if x_is_date else "XY_columnLine"
+            x_axis = {
+                "type": "DateAxis" if x_is_date else "CategoryAxis",
+                "renderer": {
+                    "grid": {"template": {"location": 0, "type": "Grid"}},
+                    "minGridDistance": 20,
+                    "labels": base_axis_labels,
+                },
+            }
+            if not x_is_date:
+                x_axis["dataFields"] = {"category": xf}
+
+            return {
+                "crossFilterFields": [{"field": x_key, "type": "where"}],
+                "drillDownAreas": [],
+                "groupType": "XY_Combo",
+                "template": template,
+                "themes": ["system"],
+                "type": "XY",
+                "legend": {"type": "Legend"},
+                "mapping": [
+                    {"alias": xf, "mappingType": x_key, "order": 0},
+                    {"alias": y1, "mappingType": "valueY", "order": 0},
+                    {"alias": y2, "mappingType": "valueY", "order": 1},
+                ],
+                "series": [
+                    {
+                        "type": "ColumnSeries",
+                        "name": s1_name,
+                        "dataFields": {x_key: xf, "valueY": y1},
+                        "sequencedInterpolation": True,
+                        "sequencedInterpolationDelay": 80,
+                        "columns": {
+                            "template": {
+                                "type": "Column",
+                                "tooltipText": f"{s1_name} ({{{x_key}}}): {{valueY}}",
+                            }
+                        },
+                    },
+                    {
+                        "type": "LineSeries",
+                        "name": s2_name,
+                        "dataFields": {x_key: xf, "valueY": y2},
+                        "strokeWidth": 3,
+                        "sequencedInterpolation": True,
+                        "sequencedInterpolationDelay": 80,
+                        "bullets": {
+                            "template": {"type": "Bullet"},
+                            "values": [{"type": "CircleBullet", "tooltipText": f"{s2_name} ({{{x_key}}}): {{valueY}}"}],
+                        },
+                    },
+                ],
+                "xAxes": [x_axis],
+                "yAxes": [{"id": "axis1", "type": "ValueAxis", "renderer": {"maxLabelPosition": 0.98}}],
+            }
+
+        if ctype in ("scatter", "bubble"):
+            xf = x_field or resolved_cols[0]
+            yf = spec.get("y_field") or resolved_cols[min(1, len(resolved_cols) - 1)]
+            sf = size_field or yf
+            lf = label_field or xf
+            data_fields: dict[str, str] = {"valueX": xf, "valueY": yf, "value": sf}
+            if label_field:
+                data_fields["category"] = lf
+            tooltip = (
+                f"[bold]{{category}}[/]\n{xf}: {{valueX}}\n{yf}: {{valueY}}"
+                + (f"\n{sf}: {{value}}" if size_field and size_field != "_size" else "")
+                if label_field
+                else f"{xf}: {{valueX}}\n{yf}: {{valueY}}"
+            )
+            series_obj: dict[str, Any] = {
+                "type": "LineSeries",
+                "name": series_names[0] if series_names else f"{yf} vs {xf}",
+                "strokeOpacity": 0,
+                "dataFields": data_fields,
+                "bullets": {
+                    "template": {"type": "Bullet"},
+                    "values": [{"type": "Circle", "radius": 6, "fillOpacity": 0.8, "tooltipText": tooltip}],
+                },
+            }
+            if ctype == "bubble" and size_field and size_field != "_size":
+                series_obj["heatRules"] = [
+                    {"dataField": "value", "min": 5, "max": 28, "property": "radius", "target": "bullets[0]"}
+                ]
+            mapping = [
+                {"alias": xf, "mappingType": "valueX", "order": 0},
+                {"alias": yf, "mappingType": "valueY", "order": 0},
+                {"alias": sf, "mappingType": "value", "order": 0},
+            ]
+            if label_field:
+                mapping.append({"alias": lf, "mappingType": "category", "order": 0})
+            return {
+                "crossFilterFields": [{"field": "category", "type": "where"}] if label_field else [],
+                "drillDownAreas": [],
+                "groupType": "XY_Bubble",
+                "template": "XY_bubble",
+                "themes": ["system"],
+                "type": "XY",
+                "mapping": mapping,
+                "series": [series_obj],
+                "xAxes": [{"type": "ValueAxis", "renderer": {"axisFills": {"template": {"disabled": True}}, "ticks": {"template": {"disabled": True}}}}],
+                "yAxes": [{"type": "ValueAxis", "renderer": {"axisFills": {"template": {"disabled": True}}, "ticks": {"template": {"disabled": True}}}}],
+            }
+
+        if ctype == "heatmap":
+            xf = x_field or resolved_cols[0]
+            yf = spec.get("y_field") or resolved_cols[min(1, len(resolved_cols) - 1)]
+            vf = spec.get("value_field") or resolved_cols[min(2, len(resolved_cols) - 1)]
+            return {
+                "crossFilterFields": [{"field": "categoryX", "type": "where"}, {"field": "categoryY", "type": "where"}],
+                "drillDownAreas": [],
+                "groupType": "XY_HeatMap",
+                "template": "XY_heatMap",
+                "themes": ["system"],
+                "type": "XY",
+                "maskBullets": False,
+                "mapping": [
+                    {"alias": xf, "mappingType": "categoryX", "order": 0},
+                    {"alias": yf, "mappingType": "categoryY", "order": 0},
+                    {"alias": vf, "mappingType": "value", "order": 0},
+                ],
+                "series": [
+                    {
+                        "id": "s1",
+                        "type": "ColumnSeries",
+                        "dataFields": {"categoryX": xf, "categoryY": yf, "value": vf},
+                        "columns": {
+                            "template": {
+                                "height": "100%",
+                                "width": "100%",
+                                "tooltipText": "{categoryY} -> {categoryX}: {value}",
+                            }
+                        },
+                        "bullets": {
+                            "values": [
+                                {
+                                    "type": "LabelBullet",
+                                    "locationX": 0.5,
+                                    "locationY": 0.5,
+                                    "label": {"type": "Label", "text": "{value}", "fill": "#ffffff", "fontWeight": "bold"},
+                                }
+                            ]
+                        },
+                        "heatRules": [
+                            {
+                                "forceCreate": True,
+                                "min": "#1e3a8a",
+                                "max": "#ff9e18",
+                                "property": "fill",
+                                "target": "columns.template",
+                            }
+                        ],
+                    }
+                ],
+                "xAxes": [
+                    {
+                        "type": "CategoryAxis",
+                        "dataFields": {"category": xf},
+                        "renderer": {"grid": {"template": {"disabled": True}}, "minGridDistance": 40, "labels": base_axis_labels},
+                    }
+                ],
+                "yAxes": [
+                    {
+                        "type": "CategoryAxis",
+                        "dataFields": {"category": yf},
+                        "renderer": {"grid": {"template": {"disabled": True}}, "inversed": True, "minGridDistance": 30},
+                    }
+                ],
+            }
+
+        if ctype in ("pie", "donut"):
+            xf = x_field or resolved_cols[0]
+            yf = value_field or resolved_cols[min(1, len(resolved_cols) - 1)]
+            is_donut = ctype == "donut"
+            res = {
+                "crossFilterFields": [{"field": "category", "type": "where"}],
+                "drillDownAreas": [],
+                "groupType": "Pie",
+                "template": "Pie_donut" if is_donut else "Pie_base",
+                "themes": ["system"],
+                "type": "Pie",
+                "radius": "68%",
+                "legend": {"type": "Legend"},
+                "mapping": [
+                    {"alias": xf, "mappingType": "category", "order": 0},
+                    {"alias": yf, "mappingType": "value", "order": 0},
+                ],
+                "series": [
+                    {
+                        "type": "PieSeries",
+                        "dataFields": {"category": xf, "value": yf},
+                        "slices": {"template": {"type": "Slice", "tooltipText": "{category}: {value} ({value.percent.formatNumber('#.0')}%)"}},
+                    }
+                ],
+            }
+            if is_donut:
+                res["innerRadius"] = "42%"
+            return res
+
+        if ctype == "gauge":
+            vf = value_field or resolved_cols[0]
+            min_v = float(spec.get("min_val", 0))
+            max_v = float(spec.get("max_val", 100))
+            return {
+                "drillDownAreas": [],
+                "groupType": "Gauge",
+                "template": "Gauge_gradientFillAndCentralLabel",
+                "themes": ["system"],
+                "type": "Gauge",
+                "mapping": [{"alias": vf, "mappingType": "value", "order": 0}],
+                "startAngle": -180,
+                "endAngle": 0,
+                "innerRadius": -15,
+                "centralLabels": [
+                    {
+                        "type": "dataField",
+                        "fontSize": 36,
+                        "fill": "#93c5fd",
+                        "horizontalCenter": "middle",
+                        "dataField": vf,
+                        "verticalCenter": "bottom",
+                    }
+                ],
+                "hands": [
+                    {
+                        "type": "ClockHand",
+                        "dataFields": {"value": vf},
+                        "fill": "#93c5fd",
+                        "stroke": "#93c5fd",
+                        "innerRadius": "55%",
+                        "radius": "95%",
+                        "startWidth": 5,
+                        "pin": {"disabled": True},
+                    }
+                ],
+                "xAxes": [
+                    {
+                        "type": "ValueAxis",
+                        "min": min_v,
+                        "max": max_v,
+                        "strictMinMax": True,
+                        "renderer": {
+                            "grid": {"template": {"disabled": True}},
+                            "line": {
+                                "stroke": {
+                                    "type": "LinearGradient",
+                                    "stops": [
+                                        {"color": "#FA3636"},
+                                        {"color": "#EDDD8E"},
+                                        {"color": "#3FAC6C"},
+                                    ],
+                                },
+                                "strokeOpacity": 1,
+                                "strokeWidth": 15,
+                            },
+                        },
+                    }
+                ],
+            }
+
+        # table (DevExTable_base)
+        captions: dict[str, str] = spec.get("column_captions") or {}
+        table_columns = [
+            {
+                "dataField": c,
+                "caption": captions.get(c, c),
+                "dataType": col_types.get(c, "string"),
+            }
+            for c in resolved_cols
+        ]
+        return {
+            "drillDownAreas": [],
+            "groupType": "Table",
+            "template": "DevExTable_base",
+            "themes": ["system"],
+            "type": "DevExTable",
+            "titles": [],
+            "columns": table_columns,
+            "general": {
+                "allowColumnReordering": False,
+                "allowGrouping": False,
+                "autoExpandAllGroup": True,
+                "columnAutoWidth": True,
+                "keyExpr": "ID",
+                "showBorders": True,
+                "showColumnHeaders": True,
+                "showColumnLines": True,
+                "showFilterRow": False,
+                "showHeaderFilter": False,
+                "showRowLines": True,
+                "wordWrapEnabled": True,
+            },
+            "pagination": {
+                "useServerPagination": False,
+                "displayMode": "compact",
+                "pageSize": 15,
+                "showInfo": True,
+                "showNavButtons": True,
+                "showPageSizeSelector": False,
+                "visible": True,
+            },
+            "outgoingFiltering": False,
         }
 
-    @staticmethod
-    def _build_task_detail_card_html(
-        task_type: str,
-        extra_metrics: dict[str, Any],
-        showcase_rows: list[dict[str, Any]],
-    ) -> tuple[str, str]:
-        """Build rich task-specific HTML table (Confusion Matrix / Forecast vs Actual / Cluster Profiles)."""
-        comp = extra_metrics.get("model_comparison") or []
-        comp_html = ""
-        if comp:
-            cols = list(comp[0].keys())
-            ths = "".join(f"<th style='padding:4px 8px;border-bottom:1px solid #cbd5e1;text-align:left;'>{c}</th>" for c in cols)
-            trs = "".join(
-                "<tr>" + "".join(f"<td style='padding:4px 8px;border-bottom:1px solid #eef2f7;'>{r.get(c, '')}</td>" for c in cols) + "</tr>"
-                for r in comp
-            )
-            comp_html = (
-                "<div style='margin-bottom:12px;'>"
-                "<div style='font-size:13px;font-weight:700;margin-bottom:4px;'>Сравнение моделей (AutoML)</div>"
-                f"<table style='width:100%;border-collapse:collapse;font-size:12px;'><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table>"
-                "</div>"
-            )
-
-        if task_type == "classification":
-            classes = extra_metrics.get("classes") or []
-            lookup = {(str(r["actual_class"]), str(r["predicted_class"])): r["cnt"] for r in showcase_rows}
-            ths = "<th style='padding:5px 8px;border:1px solid #cbd5e1;background:#f8fafc;'>Факт \\ Прогноз</th>" + "".join(
-                f"<th style='padding:5px 8px;border:1px solid #cbd5e1;background:#f8fafc;'>Класс {c}</th>" for c in classes
-            )
-            trs = ""
-            for ac in classes:
-                tds = f"<td style='padding:5px 8px;border:1px solid #cbd5e1;font-weight:700;'>Класс {ac}</td>"
-                for pc in classes:
-                    val = lookup.get((str(ac), str(pc)), 0)
-                    bg = "#dcfce7" if str(ac) == str(pc) else ("#fee2e2" if val > 0 else "#ffffff")
-                    tds += f"<td style='padding:5px 8px;border:1px solid #cbd5e1;text-align:center;background:{bg};'><b>{val}</b></td>"
-                trs += f"<tr>{tds}</tr>"
-            body = f"<table style='width:100%;border-collapse:collapse;font-size:12px;'><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table>"
-            title = "AutoML и матрица ошибок (Confusion Matrix)"
-        elif task_type == "clustering":
-            profiles = extra_metrics.get("cluster_profiles") or []
-            if profiles:
-                cols = list(profiles[0].keys())
-                ths = "".join(f"<th style='padding:4px 8px;border-bottom:1px solid #cbd5e1;text-align:left;'>{c}</th>" for c in cols)
-                trs = "".join(
-                    "<tr>" + "".join(f"<td style='padding:4px 8px;border-bottom:1px solid #eef2f7;'>{p.get(c, '')}</td>" for c in cols) + "</tr>"
-                    for p in profiles
-                )
-                body = f"<table style='width:100%;border-collapse:collapse;font-size:12px;'><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table>"
-            else:
-                body = "<div>Нет профилей кластеров</div>"
-            title = "AutoML и профили кластеров"
-        else:
-            sample = showcase_rows[:8]
-            if sample:
-                trs = "".join(
-                    "<tr>"
-                    f"<td style='padding:4px 8px;border-bottom:1px solid #eef2f7;'>{r.get('entity_label', '')}</td>"
-                    f"<td style='padding:4px 8px;border-bottom:1px solid #eef2f7;'>{r.get('actual_val', '')}</td>"
-                    f"<td style='padding:4px 8px;border-bottom:1px solid #eef2f7;'><b>{r.get('predicted_val', '')}</b></td>"
-                    f"<td style='padding:4px 8px;border-bottom:1px solid #eef2f7;'>{r.get('residual', '')}</td>"
-                    "</tr>"
-                    for r in sample
-                )
-                body = (
-                    "<table style='width:100%;border-collapse:collapse;font-size:12px;'>"
-                    "<thead><tr><th style='padding:4px 8px;border-bottom:1px solid #cbd5e1;text-align:left;'>Объект</th>"
-                    "<th style='padding:4px 8px;border-bottom:1px solid #cbd5e1;text-align:left;'>Факт</th>"
-                    "<th style='padding:4px 8px;border-bottom:1px solid #cbd5e1;text-align:left;'>Прогноз</th>"
-                    "<th style='padding:4px 8px;border-bottom:1px solid #cbd5e1;text-align:left;'>Отклонение</th></tr></thead>"
-                    f"<tbody>{trs}</tbody></table>"
-                )
-            else:
-                body = "<div>Нет точек прогноза</div>"
-            title = "AutoML и сравнение Факт / Прогноз"
-
-        full_html = (
-            "<div style='font-family:sans-serif;padding:8px 12px;width:100%;'>"
-            f"<div style='font-size:15px;font-weight:700;margin-bottom:8px;'>{title}</div>"
-            f"{comp_html}{body}</div>"
-        )
-        return title, full_html
-
-    def create_ml_dashboard(
+    def add_chart_widget(
         self,
-        task_type: str,
-        run_id: str,
+        dashboard_guid: str,
+        widget_spec: dict[str, Any],
+        model_guid: str | None = None,
+        replace_widget_guid: str | None = None,
+    ) -> dict[str, Any]:
+        """Add (or replace) a single native chart widget on an existing OmegaBI dashboard."""
+        model_detail, _ = self.resolve_model_for_dashboard(model_guid)
+        widget = self.build_chart_widget(dashboard_guid, model_detail, widget_spec)
+
+        self._api(
+            "GET",
+            f"/gateway/service-applications-dashboards/api/dashboards/{dashboard_guid}/block",
+        )
+        try:
+            self._api(
+                "PATCH",
+                "/gateway/service-widgets/api/widgets/batch",
+                body={
+                    "dashboard_guid": dashboard_guid,
+                    "edited_widgets": [],
+                    "added_widgets": [widget],
+                    "removed_widgets": [replace_widget_guid] if replace_widget_guid else [],
+                    "edited_groups": [],
+                    "added_groups": [],
+                    "removed_groups": [],
+                },
+            )
+        finally:
+            try:
+                self._api(
+                    "GET",
+                    f"/gateway/service-applications-dashboards/api/dashboards/{dashboard_guid}/unblock",
+                )
+            except Exception:
+                pass
+
+        return {
+            "widget_guid": widget["guid"],
+            "name": widget["name"],
+            "chart_type": str(widget_spec.get("chart_type") or "column").lower(),
+            "template": widget["settings"]["template"],
+            "dashboard_guid": dashboard_guid,
+            "url": f"{self.public_url}/dashboard/{dashboard_guid}",
+        }
+
+    def create_chart_dashboard(
+        self,
         title: str,
-        model_name: str,
-        metrics: list[tuple[str, float]],
-        summary_html: str,
-        feature_importance: list[dict[str, Any]],
-        preferred_model_guid: str | None = None,
+        widgets: list[dict[str, Any]],
+        description: str = "",
         app_name: str = "AI ML Dashboards",
-        extra_metrics: dict[str, Any] | None = None,
-        showcase_rows: list[dict[str, Any]] | None = None,
+        model_guid: str | None = None,
         existing_dashboard_guid: str | None = None,
     ) -> dict[str, Any]:
-        """Create or update an OmegaBI dashboard with KPI cards, LLM summary, and charts."""
-        if self.settings.omega_etl_task_guid:
-            self.trigger_etl_task()
+        """Create or update a multi-chart OmegaBI dashboard from a list of widget specs."""
+        if not widgets:
+            raise OmegaClientError("widgets list must contain at least one chart specification")
 
         app = self.ensure_application(app_name)
-        model_detail, has_live_ml_tables = self.resolve_model_for_dashboard(preferred_model_guid)
+        model_detail, _ = self.resolve_model_for_dashboard(model_guid)
 
         removed_widget_guids: list[str] = []
         if existing_dashboard_guid:
@@ -737,207 +1799,54 @@ class OmegaBIClient:
                 "GET",
                 f"/gateway/service-applications-dashboards/api/dashboards/{dash_guid}",
             )
-            existing_items = (
-                self._api(
-                    "GET",
-                    f"/gateway/service-widgets/api/widgets/dashboard/{dash_guid}",
-                )
-                or {}
-            )
-            removed_widget_guids = [
-                w["guid"] for w in existing_items.get("charts", []) if w.get("guid")
-            ]
+            existing_items = self.get_dashboard_widgets(dash_guid)
+            removed_widget_guids = [w["guid"] for w in existing_items if w.get("guid")]
         else:
             dash = self._api(
                 "POST",
                 "/gateway/service-applications-dashboards/api/dashboards",
                 body={
-                    "name": f"{title[:42]} [{run_id[-6:]}]",
-                    "description": f"Task: {task_type} | Model: {model_name} | Run: {run_id}",
+                    "name": title[:120],
+                    "description": description[:400],
                     "application": app["guid"],
                 },
             )
             dash_guid = dash["guid"]
 
-        # Acquire edit lock required before saving widgets, then always unblock
+        # Auto-layout on 36-col grid when x/y are not explicitly provided
+        built_widgets: list[dict[str, Any]] = []
+        cursor_x = 0
+        cursor_y = 0
+        row_h = 0
+        for raw_spec in widgets:
+            spec = dict(raw_spec)
+            w = int(spec.get("width", 18))
+            h = int(spec.get("height", 10))
+            if "x" not in spec or "y" not in spec:
+                if cursor_x + w > 36:
+                    cursor_x = 0
+                    cursor_y += row_h
+                    row_h = 0
+                spec["x"] = cursor_x
+                spec["y"] = cursor_y
+                spec["width"] = w
+                spec["height"] = h
+                cursor_x += w
+                row_h = max(row_h, h)
+            built_widgets.append(self.build_chart_widget(dash_guid, model_detail, spec))
+
         self._api(
             "GET",
             f"/gateway/service-applications-dashboards/api/dashboards/{dash_guid}/block",
         )
         try:
-            m1_name, m1_val = metrics[0]
-            m2_name, m2_val = metrics[1]
-            kpi1_html = (
-                "<div style='text-align:center;padding:10px;'>"
-                f"<div style='font-size:13px;color:#666;'>{m1_name} ({model_name})</div>"
-                f"<div style='font-size:32px;font-weight:700;color:#1f4b99;margin-top:6px;'>{m1_val}</div>"
-                "</div>"
-            )
-            kpi2_html = (
-                "<div style='text-align:center;padding:10px;'>"
-                f"<div style='font-size:13px;color:#666;'>{m2_name} ({task_type})</div>"
-                f"<div style='font-size:32px;font-weight:700;color:#0e7a57;margin-top:6px;'>{m2_val}</div>"
-                "</div>"
-            )
-
-            tables_by_name = {t["name"]: t for t in model_detail.get("tables", [])}
-            charts: list[dict[str, Any]] = []
-
-            if has_live_ml_tables and "ml_runs" in tables_by_name:
-                runs_tbl = tables_by_name["ml_runs"]
-                runs_fields = {f["name"]: f for f in runs_tbl.get("fields", [])}
-                sum_fld = runs_fields.get("llm_summary_html")
-                live_sum_html = "{llm_summary_html}" if sum_fld else summary_html
-                charts.append(
-                    self._build_custom_card_widget(
-                        dash_guid,
-                        model_detail,
-                        "Ответ модели и аналитический вывод",
-                        live_sum_html,
-                        {"x": 0, "y": 0, "width": 36, "height": 11},
-                        bound_table=runs_tbl,
-                        bound_field=sum_fld,
-                        where_run_id=run_id if sum_fld else None,
-                    )
-                )
-            else:
-                charts.append(
-                    self._build_custom_card_widget(
-                        dash_guid,
-                        model_detail,
-                        "Ответ модели и аналитический вывод",
-                        summary_html,
-                        {"x": 0, "y": 0, "width": 36, "height": 11},
-                    )
-                )
-
-            charts.append(
-                self._build_custom_card_widget(
-                    dash_guid,
-                    model_detail,
-                    f"KPI: {m1_name}",
-                    kpi1_html,
-                    {"x": 0, "y": 11, "width": 18, "height": 5},
-                )
-            )
-            charts.append(
-                self._build_custom_card_widget(
-                    dash_guid,
-                    model_detail,
-                    f"KPI: {m2_name}",
-                    kpi2_html,
-                    {"x": 18, "y": 11, "width": 18, "height": 5},
-                )
-            )
-
-            # Row 3: Live SQL charts when ETL storage is synced, or rich AutoML + factor importance cards
-            if has_live_ml_tables and "ml_feature_importance" in tables_by_name:
-                fi_tbl = tables_by_name["ml_feature_importance"]
-                fi_fields = {f["name"]: f for f in fi_tbl.get("fields", [])}
-                if "feature_name" in fi_fields and "importance" in fi_fields:
-                    charts.append(
-                        self._build_xy_column_widget(
-                            dash_guid,
-                            model_detail,
-                            fi_tbl,
-                            fi_fields["feature_name"],
-                            fi_fields["importance"],
-                            "Важность признаков (Live SQL)",
-                            {"x": 0, "y": 16, "width": 18, "height": 9},
-                            run_id=run_id,
-                        )
-                    )
-                task_tbl_name = f"ml_{task_type}"
-                if task_tbl_name in tables_by_name:
-                    ttbl = tables_by_name[task_tbl_name]
-                    tf = {f["name"]: f for f in ttbl.get("fields", [])}
-                    if task_type == "regression" and "entity_label" in tf and "predicted_val" in tf:
-                        charts.append(
-                            self._build_xy_column_widget(
-                                dash_guid,
-                                model_detail,
-                                ttbl,
-                                tf["entity_label"],
-                                tf["predicted_val"],
-                                "Прогноз модели (Live SQL)",
-                                {"x": 18, "y": 16, "width": 18, "height": 9},
-                                run_id=run_id,
-                            )
-                        )
-                    elif task_type == "classification" and "predicted_class" in tf and "cnt" in tf:
-                        charts.append(
-                            self._build_xy_column_widget(
-                                dash_guid,
-                                model_detail,
-                                ttbl,
-                                tf["predicted_class"],
-                                tf["cnt"],
-                                "Распределение прогнозов (Live SQL)",
-                                {"x": 18, "y": 16, "width": 18, "height": 9},
-                                run_id=run_id,
-                            )
-                        )
-                    elif task_type == "clustering" and "cluster_name" in tf and "size_val" in tf:
-                        charts.append(
-                            self._build_xy_column_widget(
-                                dash_guid,
-                                model_detail,
-                                ttbl,
-                                tf["cluster_name"],
-                                tf["size_val"],
-                                "Размеры и профили кластеров (Live SQL)",
-                                {"x": 18, "y": 16, "width": 18, "height": 9},
-                                run_id=run_id,
-                            )
-                        )
-            else:
-                def _bar_str(imp: float) -> str:
-                    filled = max(1, min(20, int(round(imp * 20))))
-                    return "█" * filled + "░" * (20 - filled)
-
-                bars = "".join(
-                    f"<tr>"
-                    f"<td style='padding:4px 8px;font-weight:600;width:220px;'>{f['feature']}</td>"
-                    f"<td style='padding:4px 8px;color:#2b6cb0;font-family:monospace;'>{_bar_str(f['importance'])}</td>"
-                    f"<td style='padding:4px 8px;text-align:right;width:60px;'><b>{int(round(f['importance'] * 100))}%</b></td>"
-                    f"</tr>"
-                    for f in feature_importance[:6]
-                )
-                fi_html = (
-                    "<div style='font-family:sans-serif;padding:8px 12px;width:100%;'>"
-                    "<div style='font-size:15px;font-weight:700;margin-bottom:8px;'>Важность факторов модели</div>"
-                    f"<table style='width:100%;border-collapse:collapse;font-size:13px;'>{bars}</table>"
-                    "</div>"
-                )
-                charts.append(
-                    self._build_custom_card_widget(
-                        dash_guid,
-                        model_detail,
-                        "Важность факторов",
-                        fi_html,
-                        {"x": 0, "y": 16, "width": 18, "height": 9},
-                    )
-                )
-                detail_title, detail_html = self._build_task_detail_card_html(
-                    task_type, extra_metrics or {}, showcase_rows or []
-                )
-                charts.append(
-                    self._build_custom_card_widget(
-                        dash_guid,
-                        model_detail,
-                        detail_title,
-                        detail_html,
-                        {"x": 18, "y": 16, "width": 18, "height": 9},
-                    )
-                )
-
             self._api(
                 "PATCH",
                 "/gateway/service-widgets/api/widgets/batch",
                 body={
                     "dashboard_guid": dash_guid,
                     "edited_widgets": [],
-                    "added_widgets": charts,
+                    "added_widgets": built_widgets,
                     "removed_widgets": removed_widget_guids,
                     "edited_groups": [],
                     "added_groups": [],
@@ -955,12 +1864,320 @@ class OmegaBIClient:
 
         return {
             "dashboard_guid": dash_guid,
-            "dashboard_name": dash.get("name"),
+            "dashboard_name": dash.get("name", title),
             "url": f"{self.public_url}/dashboard/{dash_guid}",
             "app_guid": app["guid"],
             "model_guid": model_detail["guid"],
             "model_name": model_detail.get("name"),
-            "has_live_ml_tables": has_live_ml_tables,
-            "widgets_created": len(charts),
+            "widgets_created": len(built_widgets),
+            "widget_guids": [w["guid"] for w in built_widgets],
+            "widget_templates": [w["settings"]["template"] for w in built_widgets],
             "updated_existing": bool(existing_dashboard_guid),
         }
+
+    def create_ml_dashboard(
+        self,
+        task_type: str,
+        run_id: str,
+        title: str,
+        model_name: str,
+        metrics: list[tuple[str, float]],
+        summary_html: str,
+        feature_importance: list[dict[str, Any]],
+        preferred_model_guid: str | None = None,
+        app_name: str = "AI ML Dashboards",
+        extra_metrics: dict[str, Any] | None = None,
+        showcase_rows: list[dict[str, Any]] | None = None,
+        existing_dashboard_guid: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Create or update an OmegaBI AutoML dashboard using real native interactive charts:
+        - Row 1: LLM analytical summary (CustomCard) + primary KPI Gauge (or KPI card)
+        - Row 2: Horizontal Bar (Feature Importance) + Vertical Column (AutoML model comparison)
+        - Row 3+: Task-specific native charts:
+            * regression: Combo Column+Line (Actual vs Predicted) + DevEx Table
+            * classification: HeatMap (Confusion Matrix) + Donut (Predicted class shares)
+            * clustering: Bubble/Scatter (2D PCA clusters) + Donut (Cluster shares) + DevEx Table (Profiles)
+        """
+        if self.settings.omega_etl_task_guid:
+            self.trigger_etl_task()
+
+        app = self.ensure_application(app_name)
+        model_detail, has_live_ml_tables = self.resolve_model_for_dashboard(preferred_model_guid)
+        extra = extra_metrics or {}
+        srows = showcase_rows or []
+
+        m1_name, m1_val = metrics[0]
+        m2_name, m2_val = metrics[1]
+
+        widget_specs: list[dict[str, Any]] = []
+
+        # --- Row 1 (y=0, h=10): LLM Summary + Gauge (or KPI Card) ---
+        widget_specs.append(
+            {
+                "chart_type": "card",
+                "name": "Ответ модели и аналитический вывод",
+                "html_text": summary_html,
+                "show_name": True,
+                "x": 0,
+                "y": 0,
+                "width": 25,
+                "height": 10,
+            }
+        )
+
+        # Show primary metric as native Gauge (0..100%) when it is a normalized 0..1 score
+        if isinstance(m1_val, (int, float)) and 0.0 <= float(m1_val) <= 1.0 and m1_name in {"R2", "Accuracy", "F1_macro", "Silhouette"}:
+            pct_val = round(float(m1_val) * 100.0, 1)
+            widget_specs.append(
+                {
+                    "chart_type": "gauge",
+                    "name": f"{m1_name}: {pct_val}% ({m2_name}: {m2_val})",
+                    "value_field": "score_pct",
+                    "min_val": 0,
+                    "max_val": 100,
+                    "data_rows": [{"score_pct": pct_val}],
+                    "x": 25,
+                    "y": 0,
+                    "width": 11,
+                    "height": 10,
+                }
+            )
+        else:
+            kpi_html = (
+                "<div style='text-align:center;padding:18px 10px;font-family:sans-serif;'>"
+                f"<div style='font-size:13px;opacity:0.78;'>{m1_name} ({model_name})</div>"
+                f"<div style='font-size:32px;font-weight:700;color:#60a5fa;margin:8px 0 14px;'>{m1_val}</div>"
+                f"<div style='font-size:13px;opacity:0.78;'>{m2_name} ({task_type})</div>"
+                f"<div style='font-size:26px;font-weight:700;color:#34d399;margin-top:6px;'>{m2_val}</div>"
+                "</div>"
+            )
+            widget_specs.append(
+                {
+                    "chart_type": "card",
+                    "name": f"KPI: {m1_name} / {m2_name}",
+                    "html_text": kpi_html,
+                    "show_name": True,
+                    "x": 25,
+                    "y": 0,
+                    "width": 11,
+                    "height": 10,
+                }
+            )
+
+        # --- Row 2 (y=10, h=10): Feature Importance (Horizontal Bar) + AutoML Comparison (Column) ---
+        fi_rows = [
+            {
+                "feature": str(f["feature"])[:40],
+                "importance_pct": round(float(f["importance"]) * 100.0, 1),
+            }
+            for f in (feature_importance or [])[:8]
+        ]
+        if fi_rows:
+            widget_specs.append(
+                {
+                    "chart_type": "bar",
+                    "name": "Важность факторов модели (%)",
+                    "x_field": "feature",
+                    "y_field": "importance_pct",
+                    "series_names": ["Вклад (%)"],
+                    "data_rows": fi_rows,
+                    "x": 0,
+                    "y": 10,
+                    "width": 18,
+                    "height": 10,
+                }
+            )
+
+        comp = extra.get("model_comparison") or []
+        if comp:
+            score_col = next((k for k in ("R2", "F1_macro", "Silhouette", "Accuracy") if k in comp[0]), None)
+            if score_col:
+                comp_rows = [
+                    {
+                        "model": str(r["model"])[:32],
+                        "score": round(float(r[score_col]), 4),
+                    }
+                    for r in comp
+                ]
+                allow_neg = any(r["score"] < 0 for r in comp_rows)
+                widget_specs.append(
+                    {
+                        "chart_type": "column",
+                        "name": f"Сравнение моделей AutoML ({score_col})",
+                        "x_field": "model",
+                        "y_field": "score",
+                        "series_names": [score_col],
+                        "allow_negative": allow_neg,
+                        "data_rows": comp_rows,
+                        "x": 18 if fi_rows else 0,
+                        "y": 10,
+                        "width": 18 if fi_rows else 36,
+                        "height": 10,
+                    }
+                )
+
+        # --- Row 3+ (y=20): Task-specific native charts ---
+        if task_type == "regression" and srows:
+            pts = srows[:25]
+            reg_chart_rows = [
+                {
+                    "point": f"#{r.get('point_order', i + 1)} {str(r.get('entity_label', ''))[:14]}".strip(),
+                    "actual": float(r["actual_val"]),
+                    "predicted": float(r["predicted_val"]),
+                }
+                for i, r in enumerate(pts)
+            ]
+            widget_specs.append(
+                {
+                    "chart_type": "combo",
+                    "name": "Факт vs Прогноз (тестовая выборка)",
+                    "x_field": "point",
+                    "y_field": "actual",
+                    "y2_field": "predicted",
+                    "series_names": ["Факт", "Прогноз"],
+                    "data_rows": reg_chart_rows,
+                    "x": 0,
+                    "y": 20,
+                    "width": 22,
+                    "height": 11,
+                }
+            )
+            reg_tbl_rows = [
+                {
+                    "entity": str(r.get("entity_label", "")),
+                    "actual": float(r["actual_val"]),
+                    "predicted": float(r["predicted_val"]),
+                    "residual": float(r["residual"]),
+                }
+                for r in srows[:30]
+            ]
+            widget_specs.append(
+                {
+                    "chart_type": "table",
+                    "name": "Таблица прогнозов (Факт / Прогноз / Отклонение)",
+                    "columns": ["entity", "actual", "predicted", "residual"],
+                    "column_captions": {
+                        "entity": "Объект",
+                        "actual": "Факт",
+                        "predicted": "Прогноз",
+                        "residual": "Отклонение",
+                    },
+                    "data_rows": reg_tbl_rows,
+                    "x": 22,
+                    "y": 20,
+                    "width": 14,
+                    "height": 11,
+                }
+            )
+        elif task_type == "classification" and srows:
+            hm_rows = [
+                {
+                    "actual": f"Факт: {r['actual_class']}",
+                    "predicted": f"Прогноз: {r['predicted_class']}",
+                    "cnt": int(r["cnt"]),
+                }
+                for r in srows
+            ]
+            widget_specs.append(
+                {
+                    "chart_type": "heatmap",
+                    "name": "Матрица ошибок (Confusion Matrix)",
+                    "x_field": "predicted",
+                    "y_field": "actual",
+                    "value_field": "cnt",
+                    "data_rows": hm_rows,
+                    "x": 0,
+                    "y": 20,
+                    "width": 18,
+                    "height": 11,
+                }
+            )
+            by_pred: dict[str, int] = {}
+            for r in srows:
+                pc = f"Класс {r['predicted_class']}"
+                by_pred[pc] = by_pred.get(pc, 0) + int(r["cnt"])
+            donut_rows = [{"cls": k, "cnt": v} for k, v in by_pred.items() if v > 0]
+            if donut_rows:
+                widget_specs.append(
+                    {
+                        "chart_type": "donut",
+                        "name": "Распределение прогнозов по классам",
+                        "x_field": "cls",
+                        "y_field": "cnt",
+                        "data_rows": donut_rows,
+                        "x": 18,
+                        "y": 20,
+                        "width": 18,
+                        "height": 11,
+                    }
+                )
+        elif task_type == "clustering":
+            if srows:
+                scatter_rows = [
+                    {
+                        "pca_x": float(r["pca_x"]),
+                        "pca_y": float(r["pca_y"]),
+                        "size_val": max(1.0, abs(float(r.get("size_val", 10.0)))),
+                        "cluster": str(r.get("cluster_name", f"Кластер {r.get('cluster_id', 0) + 1}")),
+                    }
+                    for r in srows[:70]
+                ]
+                widget_specs.append(
+                    {
+                        "chart_type": "bubble",
+                        "name": "Карта кластеров (2D PCA проекция)",
+                        "x_field": "pca_x",
+                        "y_field": "pca_y",
+                        "size_field": "size_val",
+                        "label_field": "cluster",
+                        "data_rows": scatter_rows,
+                        "x": 0,
+                        "y": 20,
+                        "width": 22,
+                        "height": 11,
+                    }
+                )
+            profiles = extra.get("cluster_profiles") or []
+            if profiles:
+                share_rows = [
+                    {"cluster": str(p["cluster"]), "count": int(p["count"])}
+                    for p in profiles
+                ]
+                widget_specs.append(
+                    {
+                        "chart_type": "donut",
+                        "name": "Распределение объектов по кластерам",
+                        "x_field": "cluster",
+                        "y_field": "count",
+                        "data_rows": share_rows,
+                        "x": 22,
+                        "y": 20,
+                        "width": 14,
+                        "height": 11,
+                    }
+                )
+                widget_specs.append(
+                    {
+                        "chart_type": "table",
+                        "name": "Профили кластеров (средние значения)",
+                        "data_rows": profiles,
+                        "x": 0,
+                        "y": 31,
+                        "width": 36,
+                        "height": 9,
+                    }
+                )
+
+        dash_title = f"{title[:42]} [{run_id[-6:]}]"
+        dash_desc = f"Task: {task_type} | Model: {model_name} | Run: {run_id}"
+        res = self.create_chart_dashboard(
+            title=dash_title,
+            widgets=widget_specs,
+            description=dash_desc,
+            app_name=app.get("name", app_name),
+            model_guid=model_detail["guid"],
+            existing_dashboard_guid=existing_dashboard_guid,
+        )
+        res["has_live_ml_tables"] = has_live_ml_tables
+        return res

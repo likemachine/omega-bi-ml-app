@@ -1348,7 +1348,7 @@ def generate_llm_summary(
         f"<div style='font-size:15px;font-weight:700;margin-bottom:6px;'>"
         f"Аналитический вывод модели ({html.escape(ml_result['model_name'])})"
         "</div>"
-        f"<div style='font-size:12px;color:#555;margin-bottom:8px;'>"
+        f"<div style='font-size:12px;opacity:0.78;margin-bottom:8px;'>"
         f"{html.escape(m1)}: <b>{v1}</b> &nbsp;|&nbsp; {html.escape(m2)}: <b>{v2}</b> "
         f"&nbsp;|&nbsp; Выборка: <b>{ml_result['sample_count']}</b> &nbsp;|&nbsp; "
         f"Топ признаки: {html.escape(top_feats or '-')}"

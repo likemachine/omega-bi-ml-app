@@ -1,7 +1,7 @@
 # omega-bi-mcp
 
 Отдельный FastMCP-сервер и лёгкий REST-клиент для **OmegaBI Release 3.3+**.  
-Работает **самостоятельно** (без установки веб-приложения, PostgreSQL и Ollama) с 6 инструментами управления OmegaBI, а при запуске внутри полного репозитория автоматически подключает ещё 2 ML-инструмента.
+Работает **самостоятельно** (без установки веб-приложения, PostgreSQL и Ollama) с **11 инструментами** управления OmegaBI и построения нативных интерактивных графиков (14 типов виджетов amCharts 4 / DevExtreme), а при запуске внутри полного репозитория автоматически подключает ещё 2 ML-инструмента (итого **13 инструментов**).
 
 ## Установка только MCP-сервера
 
@@ -51,14 +51,19 @@ cp .env.example .env
 
 ## Инструменты MCP
 
-**Доступны всегда (standalone):**
+**Доступны всегда (standalone — 11 инструментов):**
 1. `list_omega_datasources` — внешние источники и системные ETL/DWH-хранилища OmegaBI
 2. `list_omega_data_models` — список моделей данных OmegaBI
 3. `get_omega_model_schema(model_guid)` — таблицы и поля конкретной модели
 4. `list_omega_applications` — приложения OmegaBI
 5. `list_omega_dashboards(app_name)` — дашборды приложения
-6. `delete_omega_dashboard(dashboard_guid)` — удаление дашборда по GUID
+6. `get_omega_dashboard_widgets(dashboard_guid)` — виджеты и их раскладка на дашборде
+7. `list_omega_chart_types()` — каталог поддерживаемых нативных типов графиков (`column`, `bar`, `line`, `area`, `combo`, `stacked_column`, `scatter`, `bubble`, `heatmap`, `pie`, `donut`, `gauge`, `table`, `card`)
+8. `create_omega_dashboard(name, description, app_name)` — создание пустого дашборда
+9. `add_omega_chart_widget(...)` — добавление одного нативного графика на дашборд (по модели данных OmegaBI, внешнему источнику через Trino или переданным `data_rows`)
+10. `create_omega_chart_dashboard(title, widgets, ...)` — пакетное создание/обновление многовиджетного дашборда с авто-раскладкой на 36-колоночной сетке
+11. `delete_omega_dashboard(dashboard_guid)` — удаление дашборда по GUID
 
-**Доступны дополнительно при наличии `app/` (полная установка):**
-7. `ensure_ml_tables(task_type)` — ленивое создание ML-витрин в PostgreSQL
-8. `run_ml_and_build_dashboard(...)` — полный цикл AutoML + LLM-вывод + сборка дашборда в OmegaBI
+**Доступны дополнительно при наличии `app/` (полная установка — +2 инструмента):**
+12. `ensure_ml_tables(task_type)` — ленивое создание ML-витрин в PostgreSQL
+13. `run_ml_and_build_dashboard(...)` — полный цикл AutoML + LLM-вывод + сборка дашборда в OmegaBI с нативными графиками
