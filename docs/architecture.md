@@ -107,6 +107,7 @@ sequenceDiagram
 | `public.ml_regression` | `task_type = regression` | `run_id`, `point_order`, `entity_label`, `actual_val`, `predicted_val`, `residual`, `group_label` (до 80 точек тестовой выборки) |
 | `public.ml_classification` | `task_type = classification` | `run_id`, `actual_class`, `predicted_class`, `cnt`, `prob_avg` (ячейки матрицы ошибок) |
 | `public.ml_clustering` | `task_type = clustering` | `run_id`, `entity_id`, `cluster_id`, `cluster_name`, `pca_x`, `pca_y`, `size_val`, `feature_1`, `feature_2`, `feature_1_name`, `feature_2_name` (подвыборка до 200 точек) |
+| `public.ml_forecast` | `task_type = forecast` | `run_id`, `point_order`, `period_label`, `is_future`, `actual_val`, `predicted_val`, `lower_val`, `upper_val` (исторические периоды + прогноз на будущее) |
 
 ---
 

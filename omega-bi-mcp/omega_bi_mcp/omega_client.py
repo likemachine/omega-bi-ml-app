@@ -208,8 +208,9 @@ def _build_inline_rows_ast(
 
     def _cell_ast(val: Any, ctype: str) -> Any:
         if ctype == "number":
-            num = float(val) if _is_finite_number(val) else 0.0
-            return {"cast": [round(num, 6), {"double": {}}]}
+            if val is None or not _is_finite_number(val):
+                return {"cast": [{"null": {}}, {"double": {}}]}
+            return {"cast": [round(float(val), 6), {"double": {}}]}
         return {"literal": "" if val is None else str(val)}
 
     if len(sliced) == 1:
@@ -1891,13 +1892,14 @@ class OmegaBIClient:
         existing_dashboard_guid: str | None = None,
     ) -> dict[str, Any]:
         """
-        Create or update an OmegaBI AutoML dashboard using real native interactive charts:
-        - Row 1: LLM analytical summary (CustomCard) + primary KPI Gauge (or KPI card)
-        - Row 2: Horizontal Bar (Feature Importance) + Vertical Column (AutoML model comparison)
-        - Row 3+: Task-specific native charts:
-            * regression: Combo Column+Line (Actual vs Predicted) + DevEx Table
-            * classification: HeatMap (Confusion Matrix) + Donut (Predicted class shares)
-            * clustering: Bubble/Scatter (2D PCA clusters) + Donut (Cluster shares) + DevEx Table (Profiles)
+        Create or update a business-first OmegaBI analytics dashboard with native interactive charts:
+        - forecast: LLM business summary + Accuracy Gauge, full-width History vs Future Forecast chart
+          (actuals ONLY on past dates, forecast line on future dates), forecast table & group shares.
+        - regression: LLM business summary + Accuracy Gauge, top influence factors (↑/↓) +
+          average forecast by groups, historical backtest (Actual vs Predicted) & table.
+        - classification: LLM summary + Accuracy Gauge, top factors + predicted class shares,
+          historical Confusion Matrix HeatMap.
+        - clustering: LLM summary + Quality Gauge, 2D PCA cluster map + cluster shares + profiles table.
         """
         if self.settings.omega_etl_task_guid:
             self.trigger_etl_task()
@@ -1912,11 +1914,11 @@ class OmegaBIClient:
 
         widget_specs: list[dict[str, Any]] = []
 
-        # --- Row 1 (y=0, h=10): LLM Summary + Gauge (or KPI Card) ---
+        # --- Row 1 (y=0, h=10): Business Summary + Intuitive Accuracy Gauge ---
         widget_specs.append(
             {
                 "chart_type": "card",
-                "name": "Ответ модели и аналитический вывод",
+                "name": "Вывод и прогноз",
                 "html_text": summary_html,
                 "show_name": True,
                 "x": 0,
@@ -1926,17 +1928,33 @@ class OmegaBIClient:
             }
         )
 
-        # Show primary metric as native Gauge (0..100%) when it is a normalized 0..1 score
-        if isinstance(m1_val, (int, float)) and 0.0 <= float(m1_val) <= 1.0 and m1_name in {"R2", "Accuracy", "F1_macro", "Silhouette"}:
-            pct_val = round(float(m1_val) * 100.0, 1)
+        gauge_pct: float | None = None
+        gauge_title = ""
+        if task_type == "forecast":
+            fs = extra.get("forecast_summary") or {}
+            acc = float(fs.get("accuracy_pct", m1_val))
+            gauge_pct = round(max(0.0, min(100.0, acc)), 1)
+            gauge_title = f"Точность прогноза: {gauge_pct}% (Прогноз: {fs.get('forecast_total', m2_val)})"
+        elif task_type == "regression" and isinstance(m1_val, (int, float)) and 0.0 <= float(m1_val) <= 1.0:
+            gauge_pct = round(float(m1_val) * 100.0, 1)
+            ps = extra.get("prediction_summary") or {}
+            gauge_title = f"Точность прогноза: {gauge_pct}% (Среднее: {ps.get('predicted_mean', '-')})"
+        elif task_type == "classification" and isinstance(m1_val, (int, float)) and 0.0 <= float(m1_val) <= 1.0:
+            gauge_pct = round(float(m1_val) * 100.0, 1)
+            gauge_title = f"Точность классификации: {gauge_pct}%"
+        elif task_type == "clustering" and isinstance(m1_val, (int, float)) and 0.0 <= float(m1_val) <= 1.0:
+            gauge_pct = round(float(m1_val) * 100.0, 1)
+            gauge_title = f"Качество разделения: {gauge_pct}% (Групп: {int(m2_val)})"
+
+        if gauge_pct is not None:
             widget_specs.append(
                 {
                     "chart_type": "gauge",
-                    "name": f"{m1_name}: {pct_val}% ({m2_name}: {m2_val})",
+                    "name": gauge_title,
                     "value_field": "score_pct",
                     "min_val": 0,
                     "max_val": 100,
-                    "data_rows": [{"score_pct": pct_val}],
+                    "data_rows": [{"score_pct": gauge_pct}],
                     "x": 25,
                     "y": 0,
                     "width": 11,
@@ -1946,16 +1964,16 @@ class OmegaBIClient:
         else:
             kpi_html = (
                 "<div style='text-align:center;padding:18px 10px;font-family:sans-serif;'>"
-                f"<div style='font-size:13px;opacity:0.78;'>{m1_name} ({model_name})</div>"
+                f"<div style='font-size:13px;opacity:0.78;'>{m1_name}</div>"
                 f"<div style='font-size:32px;font-weight:700;color:#60a5fa;margin:8px 0 14px;'>{m1_val}</div>"
-                f"<div style='font-size:13px;opacity:0.78;'>{m2_name} ({task_type})</div>"
+                f"<div style='font-size:13px;opacity:0.78;'>{m2_name}</div>"
                 f"<div style='font-size:26px;font-weight:700;color:#34d399;margin-top:6px;'>{m2_val}</div>"
                 "</div>"
             )
             widget_specs.append(
                 {
                     "chart_type": "card",
-                    "name": f"KPI: {m1_name} / {m2_name}",
+                    "name": "Ключевые показатели",
                     "html_text": kpi_html,
                     "show_name": True,
                     "x": 25,
@@ -1965,51 +1983,144 @@ class OmegaBIClient:
                 }
             )
 
-        # --- Row 2 (y=10, h=10): Feature Importance (Horizontal Bar) + AutoML Comparison (Column) ---
+        # Helper for human-readable feature importance rows with ↑ / ↓ indicator
         fi_rows = [
             {
-                "feature": str(f["feature"])[:40],
+                "feature": (
+                    f"{'↑' if f.get('direction') != 'negative' else '↓'} {str(f['feature'])[:36]}"
+                ),
                 "importance_pct": round(float(f["importance"]) * 100.0, 1),
             }
             for f in (feature_importance or [])[:8]
         ]
-        if fi_rows:
+
+        # === LAYOUT 1: FUTURE TIME-SERIES FORECAST ===
+        if task_type == "forecast" and srows:
+            fs = extra.get("forecast_summary") or {}
+            metric_lbl = fs.get("metric_label") or "Показатель"
+            fc_chart_rows = [
+                {
+                    "period": str(r["period_label"]),
+                    "actual": float(r["actual_val"]) if r.get("actual_val") is not None else None,
+                    "forecast": float(r["predicted_val"]) if r.get("predicted_val") is not None else None,
+                }
+                for r in srows
+            ]
+            # Row 2 (full width): History (actual bars) + Future (forecast line, NO fake actuals!)
             widget_specs.append(
                 {
-                    "chart_type": "bar",
-                    "name": "Важность факторов модели (%)",
-                    "x_field": "feature",
-                    "y_field": "importance_pct",
-                    "series_names": ["Вклад (%)"],
-                    "data_rows": fi_rows,
+                    "chart_type": "combo",
+                    "name": f"История (Факт) и Прогноз на будущее — {metric_lbl}",
+                    "x_field": "period",
+                    "y_field": "actual",
+                    "y2_field": "forecast",
+                    "series_names": ["Факт (история)", "Прогноз (будущее)"],
+                    "data_rows": fc_chart_rows,
                     "x": 0,
                     "y": 10,
-                    "width": 18,
-                    "height": 10,
+                    "width": 36,
+                    "height": 12,
                 }
             )
 
-        comp = extra.get("model_comparison") or []
-        if comp:
-            score_col = next((k for k in ("R2", "F1_macro", "Silhouette", "Accuracy") if k in comp[0]), None)
-            if score_col:
-                comp_rows = [
+            # Row 3: Forecast period table + Group share donut (if available)
+            tbl_rows = []
+            for r in srows:
+                is_f = bool(r.get("is_future"))
+                if is_f:
+                    lo = r.get("lower_val")
+                    hi = r.get("upper_val")
+                    rng = f"{lo} – {hi}" if (lo is not None and hi is not None) else ""
+                    tbl_rows.append(
+                        {
+                            "period": str(r["period_label"]),
+                            "kind": "Прогноз",
+                            "value": float(r["predicted_val"]) if r.get("predicted_val") is not None else 0.0,
+                            "range": rng,
+                        }
+                    )
+            # Also include last 5 historical periods for immediate comparison
+            hist_tail = [r for r in srows if not r.get("is_future")][-5:]
+            for r in reversed(hist_tail):
+                tbl_rows.append(
                     {
-                        "model": str(r["model"])[:32],
-                        "score": round(float(r[score_col]), 4),
+                        "period": str(r["period_label"]),
+                        "kind": "Факт (история)",
+                        "value": float(r["actual_val"]) if r.get("actual_val") is not None else 0.0,
+                        "range": "—",
                     }
-                    for r in comp
+                )
+
+            g_break = extra.get("group_breakdown") or []
+            g_col = extra.get("group_by_col") or "группам"
+            widget_specs.append(
+                {
+                    "chart_type": "table",
+                    "name": "Таблица прогноза по периодам (будущее и недавний факт)",
+                    "columns": ["period", "kind", "value", "range"],
+                    "column_captions": {
+                        "period": "Период",
+                        "kind": "Тип",
+                        "value": "Значение",
+                        "range": "Ориентир. диапазон",
+                    },
+                    "data_rows": tbl_rows,
+                    "x": 0,
+                    "y": 22,
+                    "width": 20 if g_break else 36,
+                    "height": 10,
+                }
+            )
+            if g_break:
+                donut_rows = [
+                    {"group": str(g["group"]), "projected": float(g["projected_total"])}
+                    for g in g_break
                 ]
-                allow_neg = any(r["score"] < 0 for r in comp_rows)
+                widget_specs.append(
+                    {
+                        "chart_type": "donut",
+                        "name": f"Ожидаемый прогноз по «{g_col}»",
+                        "x_field": "group",
+                        "y_field": "projected",
+                        "data_rows": donut_rows,
+                        "x": 20,
+                        "y": 22,
+                        "width": 16,
+                        "height": 10,
+                    }
+                )
+
+        # === LAYOUT 2: TABULAR REGRESSION ===
+        elif task_type == "regression":
+            group_avgs = extra.get("group_averages") or []
+            group_col = extra.get("group_by_col") or "группам"
+            if fi_rows:
+                widget_specs.append(
+                    {
+                        "chart_type": "bar",
+                        "name": "Что сильнее всего влияет на показатель (%, ↑ рост / ↓ снижение)",
+                        "x_field": "feature",
+                        "y_field": "importance_pct",
+                        "series_names": ["Вклад (%)"],
+                        "data_rows": fi_rows,
+                        "x": 0,
+                        "y": 10,
+                        "width": 18 if group_avgs else 36,
+                        "height": 10,
+                    }
+                )
+            if group_avgs:
                 widget_specs.append(
                     {
                         "chart_type": "column",
-                        "name": f"Сравнение моделей AutoML ({score_col})",
-                        "x_field": "model",
-                        "y_field": "score",
-                        "series_names": [score_col],
-                        "allow_negative": allow_neg,
-                        "data_rows": comp_rows,
+                        "name": f"Средний прогноз по «{group_col}»",
+                        "x_field": "group",
+                        "y_field": "avg_predicted",
+                        "series_names": ["Средний прогноз"],
+                        "data_rows": [
+                            {"group": str(g["group"]), "avg_predicted": float(g["avg_predicted"])}
+                            for g in group_avgs
+                        ],
                         "x": 18 if fi_rows else 0,
                         "y": 10,
                         "width": 18 if fi_rows else 36,
@@ -2017,87 +2128,82 @@ class OmegaBIClient:
                     }
                 )
 
-        # --- Row 3+ (y=20): Task-specific native charts ---
-        if task_type == "regression" and srows:
-            pts = srows[:25]
-            reg_chart_rows = [
-                {
-                    "point": f"#{r.get('point_order', i + 1)} {str(r.get('entity_label', ''))[:14]}".strip(),
-                    "actual": float(r["actual_val"]),
-                    "predicted": float(r["predicted_val"]),
-                }
-                for i, r in enumerate(pts)
-            ]
-            widget_specs.append(
-                {
-                    "chart_type": "combo",
-                    "name": "Факт vs Прогноз (тестовая выборка)",
-                    "x_field": "point",
-                    "y_field": "actual",
-                    "y2_field": "predicted",
-                    "series_names": ["Факт", "Прогноз"],
-                    "data_rows": reg_chart_rows,
-                    "x": 0,
-                    "y": 20,
-                    "width": 22,
-                    "height": 11,
-                }
-            )
-            reg_tbl_rows = [
-                {
-                    "entity": str(r.get("entity_label", "")),
-                    "actual": float(r["actual_val"]),
-                    "predicted": float(r["predicted_val"]),
-                    "residual": float(r["residual"]),
-                }
-                for r in srows[:30]
-            ]
-            widget_specs.append(
-                {
-                    "chart_type": "table",
-                    "name": "Таблица прогнозов (Факт / Прогноз / Отклонение)",
-                    "columns": ["entity", "actual", "predicted", "residual"],
-                    "column_captions": {
-                        "entity": "Объект",
-                        "actual": "Факт",
-                        "predicted": "Прогноз",
-                        "residual": "Отклонение",
-                    },
-                    "data_rows": reg_tbl_rows,
-                    "x": 22,
-                    "y": 20,
-                    "width": 14,
-                    "height": 11,
-                }
-            )
-        elif task_type == "classification" and srows:
-            hm_rows = [
-                {
-                    "actual": f"Факт: {r['actual_class']}",
-                    "predicted": f"Прогноз: {r['predicted_class']}",
-                    "cnt": int(r["cnt"]),
-                }
-                for r in srows
-            ]
-            widget_specs.append(
-                {
-                    "chart_type": "heatmap",
-                    "name": "Матрица ошибок (Confusion Matrix)",
-                    "x_field": "predicted",
-                    "y_field": "actual",
-                    "value_field": "cnt",
-                    "data_rows": hm_rows,
-                    "x": 0,
-                    "y": 20,
-                    "width": 18,
-                    "height": 11,
-                }
-            )
+            if srows:
+                pts = srows[:25]
+                reg_chart_rows = [
+                    {
+                        "point": f"#{r.get('point_order', i + 1)} {str(r.get('entity_label', ''))[:14]}".strip(),
+                        "actual": float(r["actual_val"]),
+                        "predicted": float(r["predicted_val"]),
+                    }
+                    for i, r in enumerate(pts)
+                ]
+                widget_specs.append(
+                    {
+                        "chart_type": "combo",
+                        "name": "Проверка на исторических данных: Факт vs Прогноз",
+                        "x_field": "point",
+                        "y_field": "actual",
+                        "y2_field": "predicted",
+                        "series_names": ["Факт (история)", "Прогноз модели"],
+                        "data_rows": reg_chart_rows,
+                        "x": 0,
+                        "y": 20,
+                        "width": 22,
+                        "height": 11,
+                    }
+                )
+                reg_tbl_rows = [
+                    {
+                        "entity": str(r.get("entity_label", "")),
+                        "actual": float(r["actual_val"]),
+                        "predicted": float(r["predicted_val"]),
+                        "residual": float(r["residual"]),
+                    }
+                    for r in srows[:30]
+                ]
+                widget_specs.append(
+                    {
+                        "chart_type": "table",
+                        "name": "Детальная таблица проверки (Факт / Прогноз / Отклонение)",
+                        "columns": ["entity", "actual", "predicted", "residual"],
+                        "column_captions": {
+                            "entity": "Объект",
+                            "actual": "Факт",
+                            "predicted": "Прогноз",
+                            "residual": "Отклонение",
+                        },
+                        "data_rows": reg_tbl_rows,
+                        "x": 22,
+                        "y": 20,
+                        "width": 14,
+                        "height": 11,
+                    }
+                )
+
+        # === LAYOUT 3: CLASSIFICATION ===
+        elif task_type == "classification":
             by_pred: dict[str, int] = {}
             for r in srows:
                 pc = f"Класс {r['predicted_class']}"
                 by_pred[pc] = by_pred.get(pc, 0) + int(r["cnt"])
             donut_rows = [{"cls": k, "cnt": v} for k, v in by_pred.items() if v > 0]
+
+            if fi_rows:
+                widget_specs.append(
+                    {
+                        "chart_type": "bar",
+                        "name": "Главные факторы влияния (%)",
+                        "x_field": "feature",
+                        "y_field": "importance_pct",
+                        "series_names": ["Вклад (%)"],
+                        "data_rows": fi_rows,
+                        "x": 0,
+                        "y": 10,
+                        "width": 18 if donut_rows else 36,
+                        "height": 10,
+                    }
+                )
             if donut_rows:
                 widget_specs.append(
                     {
@@ -2106,13 +2212,39 @@ class OmegaBIClient:
                         "x_field": "cls",
                         "y_field": "cnt",
                         "data_rows": donut_rows,
-                        "x": 18,
+                        "x": 18 if fi_rows else 0,
+                        "y": 10,
+                        "width": 18 if fi_rows else 36,
+                        "height": 10,
+                    }
+                )
+            if srows:
+                hm_rows = [
+                    {
+                        "actual": f"Факт: {r['actual_class']}",
+                        "predicted": f"Прогноз: {r['predicted_class']}",
+                        "cnt": int(r["cnt"]),
+                    }
+                    for r in srows
+                ]
+                widget_specs.append(
+                    {
+                        "chart_type": "heatmap",
+                        "name": "Проверка точности на истории (Матрица совпадений)",
+                        "x_field": "predicted",
+                        "y_field": "actual",
+                        "value_field": "cnt",
+                        "data_rows": hm_rows,
+                        "x": 0,
                         "y": 20,
-                        "width": 18,
+                        "width": 36,
                         "height": 11,
                     }
                 )
-        elif task_type == "clustering":
+
+        # === LAYOUT 4: CLUSTERING ===
+        else:
+            profiles = extra.get("cluster_profiles") or []
             if srows:
                 scatter_rows = [
                     {
@@ -2126,19 +2258,18 @@ class OmegaBIClient:
                 widget_specs.append(
                     {
                         "chart_type": "bubble",
-                        "name": "Карта кластеров (2D PCA проекция)",
+                        "name": "Карта сегментов (кластеров)",
                         "x_field": "pca_x",
                         "y_field": "pca_y",
                         "size_field": "size_val",
                         "label_field": "cluster",
                         "data_rows": scatter_rows,
                         "x": 0,
-                        "y": 20,
-                        "width": 22,
+                        "y": 10,
+                        "width": 22 if profiles else 36,
                         "height": 11,
                     }
                 )
-            profiles = extra.get("cluster_profiles") or []
             if profiles:
                 share_rows = [
                     {"cluster": str(p["cluster"]), "count": int(p["count"])}
@@ -2147,30 +2278,30 @@ class OmegaBIClient:
                 widget_specs.append(
                     {
                         "chart_type": "donut",
-                        "name": "Распределение объектов по кластерам",
+                        "name": "Распределение объектов по группам",
                         "x_field": "cluster",
                         "y_field": "count",
                         "data_rows": share_rows,
-                        "x": 22,
-                        "y": 20,
-                        "width": 14,
+                        "x": 22 if srows else 0,
+                        "y": 10,
+                        "width": 14 if srows else 36,
                         "height": 11,
                     }
                 )
                 widget_specs.append(
                     {
                         "chart_type": "table",
-                        "name": "Профили кластеров (средние значения)",
+                        "name": "Профили найденных групп (средние значения)",
                         "data_rows": profiles,
                         "x": 0,
-                        "y": 31,
+                        "y": 21,
                         "width": 36,
-                        "height": 9,
+                        "height": 10,
                     }
                 )
 
-        dash_title = f"{title[:42]} [{run_id[-6:]}]"
-        dash_desc = f"Task: {task_type} | Model: {model_name} | Run: {run_id}"
+        dash_title = f"{title[:44]} [{run_id[-6:]}]"
+        dash_desc = f"Task: {task_type} | Run: {run_id}"
         res = self.create_chart_dashboard(
             title=dash_title,
             widgets=widget_specs,

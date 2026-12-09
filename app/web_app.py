@@ -194,6 +194,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label>Режим выбора задачи</label>
             <select id="taskType">
               <option value="">Авто (определяет LLM + планировщик)</option>
+              <option value="forecast">Прогноз на будущее (временной ряд)</option>
               <option value="classification">Классификация (LogReg vs CART Tree)</option>
               <option value="regression">Регрессия (Ridge vs Poly2 vs CART Tree)</option>
               <option value="clustering">Кластеризация (K-Means++ авто-k)</option>

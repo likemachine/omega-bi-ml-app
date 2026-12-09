@@ -92,6 +92,23 @@ DDL_TASK_TABLES: dict[str, tuple[str, str]] = {
         CREATE INDEX IF NOT EXISTS idx_ml_clu_run_id ON public.ml_clustering (run_id);
         """,
     ),
+    "forecast": (
+        "ml_forecast",
+        """
+        CREATE TABLE IF NOT EXISTS public.ml_forecast (
+            id BIGSERIAL PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            point_order INTEGER NOT NULL,
+            period_label TEXT NOT NULL,
+            is_future BOOLEAN NOT NULL DEFAULT FALSE,
+            actual_val DOUBLE PRECISION,
+            predicted_val DOUBLE PRECISION,
+            lower_val DOUBLE PRECISION,
+            upper_val DOUBLE PRECISION
+        );
+        CREATE INDEX IF NOT EXISTS idx_ml_fc_run_id ON public.ml_forecast (run_id);
+        """,
+    ),
 }
 
 TIME_DATA_TYPES = {
@@ -624,6 +641,28 @@ def save_ml_run(
                         for r in rows
                     ],
                 )
+            elif task_type == "forecast" and rows:
+                cur.executemany(
+                    """
+                    INSERT INTO public.ml_forecast
+                        (run_id, point_order, period_label, is_future,
+                         actual_val, predicted_val, lower_val, upper_val)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    [
+                        (
+                            run_id,
+                            int(r["point_order"]),
+                            str(r["period_label"]),
+                            bool(r.get("is_future", False)),
+                            float(r["actual_val"]) if r.get("actual_val") is not None else None,
+                            float(r["predicted_val"]) if r.get("predicted_val") is not None else None,
+                            float(r["lower_val"]) if r.get("lower_val") is not None else None,
+                            float(r["upper_val"]) if r.get("upper_val") is not None else None,
+                        )
+                        for r in rows
+                    ],
+                )
         conn.commit()
     return ensured
 
@@ -685,6 +724,7 @@ def clear_runs(results_dsn: str) -> dict[str, int]:
         "ml_regression",
         "ml_classification",
         "ml_clustering",
+        "ml_forecast",
     )
     deleted: dict[str, int] = {}
     with psycopg.connect(results_dsn, connect_timeout=5) as conn:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import html
 import json
 import math
@@ -23,6 +23,105 @@ NUMERIC_PG_TYPES = {
     "real",
     "decimal",
 }
+TIME_PG_TYPES = {
+    "timestamp without time zone",
+    "timestamp with time zone",
+    "date",
+}
+
+# Universal Russian-to-English semantic stems for matching user queries to DB columns
+_SEMANTIC_HINTS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("заказ", "order"), ("order",)),
+    (("колич", "числ", "кол-во", "штук", "сколько", "count", "qty"), ("count", "qty", "quantity", "cnt", "num")),
+    (("доход", "выручк", "зарплат", "прибыл", "income", "revenue"), ("income", "revenue", "salary", "profit", "sales")),
+    (("расход", "затрат", "трат", "издерж", "expense", "cost"), ("expense", "cost", "spend")),
+    (("цен", "стоим", "чек", "сумм", "price", "amount"), ("price", "amount", "total", "cost", "sum")),
+    (("отток", "уход", "уйд", "churn"), ("churn",)),
+    (("статус", "состоян", "status", "state"), ("status", "state")),
+    (("возраст", "age"), ("age",)),
+    (("просто", "downtime", "idle"), ("downtime", "idle", "stop")),
+    (("ошибк", "сбой", "отказ", "авар", "брак", "fail", "error", "fault"), ("fail", "error", "fault", "defect", "alarm")),
+    (("выпуск", "произв", "объем", "объём", "output", "prod"), ("output", "prod", "volume", "yield")),
+    (("эффектив", "загруз", "oee", "util"), ("oee", "util", "load", "eff")),
+]
+
+_FORECAST_QUERY_HINTS = (
+    "дальнейш",
+    "будущ",
+    "динамик",
+    "тренд",
+    "вперёд",
+    "вперед",
+    "на следующ",
+    "на месяц",
+    "на недел",
+    "на квартал",
+    "на год",
+    "по дням",
+    "по неделям",
+    "по месяцам",
+    "forecast",
+    "future",
+    "trend",
+    "time series",
+    "next month",
+    "next week",
+    "спрогнозируй количество",
+    "прогноз количества",
+    "прогноз заказов",
+    "прогноз продаж",
+    "прогноз выручки",
+    "прогноз простоев",
+)
+
+
+def _score_column_semantic(col_name: str, query_low: str) -> int:
+    """Score how well a column name matches Russian or English words in the user query."""
+    cname = col_name.lower()
+    score = 0
+    if len(cname) >= 3 and cname in query_low:
+        score += 6
+    parts = [p for p in re.split(r"[_\W]+", cname) if len(p) >= 3]
+    for p in parts:
+        if p in query_low:
+            score += 3
+    for ru_stems, en_stems in _SEMANTIC_HINTS:
+        if any(rs in query_low for rs in ru_stems):
+            if any(es in cname for es in en_stems):
+                score += 3
+    return score
+
+
+def _extract_horizon_from_query(query_low: str) -> tuple[int | None, str | None]:
+    """Extract optional forecast horizon and unit hint from query (e.g. 'на 6 месяцев')."""
+    m = re.search(r"на\s+(\d+)\s*(дн|ден|нед|мес|кварт)", query_low)
+    if not m:
+        m = re.search(r"next\s+(\d+)\s*(day|week|month)", query_low)
+    if not m:
+        return None, None
+    val = max(1, min(24, int(m.group(1))))
+    u = m.group(2)
+    if u.startswith(("д", "day")):
+        return val, "day"
+    if u.startswith(("нед", "week")):
+        return val, "week"
+    if u.startswith("кварт"):
+        return min(12, val * 3), "month"
+    return val, "month"
+
+
+def _has_temporal_col(cols_meta: list[dict[str, Any]]) -> str | None:
+    for c in cols_meta:
+        if c.get("type") in TIME_PG_TYPES:
+            return c["name"]
+    return None
+
+
+def _has_numeric_target(cols_meta: list[dict[str, Any]]) -> bool:
+    return any(
+        not _is_id_col(c["name"]) and c.get("type") in NUMERIC_PG_TYPES
+        for c in cols_meta
+    )
 
 
 def _is_id_col(name: str) -> bool:
@@ -135,18 +234,24 @@ def _pick_target_generic(
     task_type: str,
     query_low: str,
 ) -> str | None:
-    """Choose a suitable target column purely from query tokens, types, and distinct counts."""
+    """Choose a suitable target column from semantic query overlap, types, and distinct counts."""
     non_id = [c for c in cols_meta if not _is_id_col(c["name"])]
     if task_type == "clustering" or not non_id:
         return None
 
+    # 1. Semantic match between query tokens (RU/EN) and column names
+    scored: list[tuple[int, dict[str, Any]]] = []
     for c in non_id:
-        cname = c["name"].lower()
-        if len(cname) >= 3 and cname in query_low:
-            if task_type == "regression" and c["type"] in NUMERIC_PG_TYPES:
-                return c["name"]
-            if task_type == "classification":
-                return c["name"]
+        sc = _score_column_semantic(c["name"], query_low)
+        if sc <= 0:
+            continue
+        if task_type in {"regression", "forecast"} and c["type"] in NUMERIC_PG_TYPES:
+            scored.append((sc, c))
+        elif task_type == "classification":
+            scored.append((sc, c))
+    if scored:
+        scored.sort(key=lambda x: (x[0], x[1].get("distinct_est") or 0), reverse=True)
+        return scored[0][1]["name"]
 
     if task_type == "classification":
         bool_cols = [c for c in non_id if c["type"] == "boolean"]
@@ -157,7 +262,6 @@ def _pick_target_generic(
             for c in non_id
             if c.get("distinct_est") is not None and 2 <= int(c["distinct_est"]) <= 10
         ]
-        # Prefer low-cardinality integer/smallint or non-date text columns
         low_card.sort(
             key=lambda c: (
                 0 if c["type"] in {"smallint", "integer", "boolean"} else 1,
@@ -172,10 +276,16 @@ def _pick_target_generic(
         num_cols = [c for c in non_id if c["type"] in NUMERIC_PG_TYPES]
         return num_cols[-1]["name"] if num_cols else non_id[-1]["name"]
 
-    # Regression target: prefer continuous numeric column with highest distinct_est
+    # Regression / Forecast target: numeric non-ID column
     num_cols = [c for c in non_id if c["type"] in NUMERIC_PG_TYPES]
     if not num_cols:
+        # For forecast, None means COUNT(*) records per time period!
         return None
+    if task_type == "forecast" and any(k in query_low for k in ("заказ", "колич", "числ", "сколько", "count")):
+        # Prefer count/quantity column if present
+        cnt_cols = [c for c in num_cols if any(k in c["name"].lower() for k in ("count", "qty", "quantity", "order", "cnt"))]
+        if cnt_cols:
+            return cnt_cols[0]["name"]
     num_cols.sort(
         key=lambda c: (
             1 if (c.get("distinct_est") or 0) > 10 else 0,
@@ -195,48 +305,85 @@ def _fallback_plan(
     forced_target_col: str | None = None,
     forced_k: int | None = None,
 ) -> dict[str, Any]:
-    """Universal heuristic planner without any domain-specific hardcoded names."""
+    """Universal heuristic planner with RU/EN semantic matching and zero-crash target guards."""
     q = user_query.lower()
     valid_map = {t["table"]: t for t in schema_info}
     chosen_table = _match_table_ref(forced_table, valid_map)
+    horizon_val, horizon_unit = _extract_horizon_from_query(q)
+
+    wants_forecast = any(k in q for k in _FORECAST_QUERY_HINTS) or horizon_val is not None
 
     if not chosen_table and schema_info:
         want_join = any(k in q for k in ("join", "объедин", "связ"))
-        # Score tables by query overlap with table/column names + row count
-        def _table_score(t: dict[str, Any]) -> tuple[int, int, int]:
+
+        def _table_score(t: dict[str, Any]) -> tuple[int, int, int, int]:
             is_j = bool(t.get("is_virtual_join"))
             t_short = _short_tbl(t["table"]).replace("__joined", "").lower()
-            hits = (2 if t_short in q else 0) + sum(
-                1 for c in t.get("columns", []) if len(c["name"]) >= 3 and c["name"].lower() in q
+            cols_m = t.get("columns", [])
+            t_hit = _score_column_semantic(t_short, q)
+            col_hits = sum(
+                _score_column_semantic(c["name"], q)
+                for c in cols_m
+                if not _is_id_col(c["name"])
             )
+            has_time = 1 if _has_temporal_col(cols_m) else 0
+            has_num = 1 if _has_numeric_target(cols_m) else 0
             join_bonus = 1 if (want_join and is_j) else (0 if not is_j else -1)
-            return (hits, join_bonus, int(t.get("rows_est") or 0))
+            # Prefer tables with a matching numeric column & time column for forecasts
+            fit_bonus = (2 if (wants_forecast and has_time) else 0) + (1 if has_num else 0)
+            return (t_hit + col_hits, fit_bonus, join_bonus, int(t.get("rows_est") or 0))
 
         chosen_table = max(schema_info, key=_table_score)["table"]
 
     table_meta = valid_map.get(chosen_table or "", {"columns": []})
     cols_meta = table_meta.get("columns", [])
     cols = [c["name"] for c in cols_meta]
+    time_col = _has_temporal_col(cols_meta)
 
-    task_type = forced_task_type if forced_task_type in {"regression", "classification", "clustering"} else None
+    valid_tasks = {"forecast", "regression", "classification", "clustering"}
+    task_type = forced_task_type if forced_task_type in valid_tasks else None
     if not task_type:
         if any(k in q for k in ("кластер", "сегмент", "групп", "профил", "cluster", "segment")):
             task_type = "clustering"
-        elif any(k in q for k in ("класс", "вероятност", "состояни", "отказ", "сбой", "статус", "категор", "classif", "status", "state", "anomaly")):
+        elif any(k in q for k in ("класс", "вероятност", "отток", "состояни", "отказ", "сбой", "статус", "категор", "classif", "status", "state", "anomaly", "churn")):
             task_type = "classification"
-        elif any(k in q for k in ("прогноз", "предскаж", "оцени", "регресс", "значение", "параметр", "regress", "forecast", "predict")):
-            task_type = "regression"
+        elif wants_forecast and time_col:
+            task_type = "forecast"
+        elif any(k in q for k in ("прогноз", "предскаж", "оцени", "регресс", "значение", "параметр", "regress", "predict")):
+            task_type = "forecast" if (time_col and not _has_numeric_target(cols_meta)) else "regression"
         else:
             has_low_card = any(
                 not _is_id_col(c["name"]) and c.get("distinct_est") is not None and 2 <= int(c["distinct_est"]) <= 8
                 for c in cols_meta
             )
-            task_type = "classification" if has_low_card else "regression"
+            task_type = "classification" if has_low_card else ("forecast" if time_col and not _has_numeric_target(cols_meta) else "regression")
 
     if forced_target_col and forced_target_col in cols and task_type != "clustering":
-        target_col = forced_target_col
+        target_col: str | None = forced_target_col
     else:
         target_col = _pick_target_generic(cols_meta, task_type, q)
+
+    # Zero-crash guard: never leave regression with target_col=None
+    if task_type == "regression" and target_col is None:
+        if time_col and not forced_task_type:
+            task_type = "forecast"
+        elif not forced_table:
+            num_tables = [t for t in schema_info if _has_numeric_target(t.get("columns", []))]
+            if num_tables:
+                alt = max(
+                    num_tables,
+                    key=lambda t: (
+                        sum(_score_column_semantic(c["name"], q) for c in t["columns"] if not _is_id_col(c["name"])),
+                        int(t.get("rows_est") or 0),
+                    ),
+                )
+                chosen_table = alt["table"]
+                cols_meta = alt["columns"]
+                time_col = _has_temporal_col(cols_meta)
+                target_col = _pick_target_generic(cols_meta, "regression", q)
+        if task_type == "regression" and target_col is None and not forced_task_type:
+            task_type = "classification"
+            target_col = _pick_target_generic(cols_meta, "classification", q)
 
     feature_cols = [
         c["name"]
@@ -247,9 +394,12 @@ def _fallback_plan(
         "task_type": task_type,
         "table": chosen_table or "",
         "target_col": target_col,
+        "time_col": time_col,
+        "horizon": horizon_val,
+        "horizon_unit": horizon_unit,
         "feature_cols": feature_cols,
         "k_clusters": forced_k,
-        "dashboard_title": f"ML: {user_query.strip()[:48]}",
+        "dashboard_title": f"Прогноз: {user_query.strip()[:48]}" if task_type == "forecast" else f"Анализ: {user_query.strip()[:48]}",
     }
 
 
@@ -263,7 +413,7 @@ def plan_ml_task(
     forced_target_col: str | None = None,
     forced_k: int | None = None,
 ) -> dict[str, Any]:
-    """Use Ollama to pick task_type, table, target_col, and features, honoring explicit overrides."""
+    """Use Ollama to pick task_type (incl. future forecast), table, target_col, and features."""
     fallback = _fallback_plan(
         user_query,
         schema_info,
@@ -296,18 +446,29 @@ def plan_ml_task(
     if forced_target_col:
         hints.append(f"target_col={forced_target_col}")
     prompt = (
-        "You are an ML task planner for PostgreSQL analytics.\n"
-        "Tables ending with '__joined' are auto-generated Foreign-Key JOIN views combining related tables.\n"
+        "You are an analytics task planner for PostgreSQL.\n"
+        "Tables ending with '__joined' are auto-generated Foreign-Key JOIN views.\n"
+        "Choose task_type carefully:\n"
+        "- 'forecast': when the user asks about future values/orders/sales/volume/trends over time "
+        "(e.g. 'дальнейшие', 'будущие', 'прогноз количества заказов', 'динамика', 'на следующие месяцы/недели') "
+        "and the table has a date/timestamp column. Set target_col to the matching numeric metric "
+        "(e.g. orders_count for 'количество заказов', monthly_income for 'доход', quantity for 'количество'), "
+        "OR null if the table has no numeric metric (to forecast record COUNT per period).\n"
+        "- 'regression': when predicting a numeric column from other attributes (NOT future time horizon). "
+        "NEVER choose 'regression' on a table without non-ID numeric columns.\n"
+        "- 'classification': when predicting a category/status/boolean/churn.\n"
+        "- 'clustering': when segmenting/grouping records into clusters.\n"
         f"Available tables:\n{json.dumps(schema_brief, ensure_ascii=False)}\n\n"
         f"User query: {user_query}\n"
         + (f"User overrides (MUST respect): {', '.join(hints)}\n" if hints else "")
         + "Return strictly valid JSON with keys:\n"
-        '{"task_type": "regression|classification|clustering", '
+        '{"task_type": "forecast|regression|classification|clustering", '
         '"table": "schema.table_name", '
-        '"target_col": "column_name_or_null_for_clustering", '
+        '"target_col": "column_name_or_null", '
         '"feature_cols": ["numeric_temporal_or_categorical_cols"], '
+        '"horizon": null, '
         '"k_clusters": null, '
-        '"dashboard_title": "short Russian title up to 60 chars"}'
+        '"dashboard_title": "short clear Russian business title up to 55 chars"}'
     )
     raw = _ollama_chat(
         ollama_url,
@@ -333,21 +494,54 @@ def plan_ml_task(
     if not table:
         return fallback
 
-    tcols = {c["name"] for c in valid_map[table].get("columns", [])}
+    cols_meta = valid_map[table].get("columns", [])
+    tcols = {c["name"] for c in cols_meta}
+    time_col = _has_temporal_col(cols_meta)
+
+    valid_tasks = {"forecast", "regression", "classification", "clustering"}
     task_type = forced_task_type or parsed.get("task_type")
-    if task_type not in {"regression", "classification", "clustering"}:
+    if task_type not in valid_tasks:
         task_type = fallback["task_type"]
 
+    # If user query clearly asks for a future forecast and table has a date column, prefer forecast
+    if (
+        not forced_task_type
+        and task_type == "regression"
+        and fallback["task_type"] == "forecast"
+        and time_col
+    ):
+        task_type = "forecast"
+
+    # If forecast selected on a table without any date/time column, fall back cleanly
+    if task_type == "forecast" and not time_col:
+        task_type = "regression" if _has_numeric_target(cols_meta) else "classification"
+
     if task_type == "clustering":
-        target_col = None
+        target_col: str | None = None
     elif forced_target_col and forced_target_col in tcols:
         target_col = forced_target_col
     else:
-        target_col = parsed.get("target_col")
-        if target_col not in tcols:
-            target_col = _pick_target_generic(
-                valid_map[table].get("columns", []), task_type, user_query.lower()
-            )
+        parsed_target = parsed.get("target_col")
+        semantic_pick = _pick_target_generic(cols_meta, task_type, user_query.lower())
+        if parsed_target in tcols and not _is_id_col(str(parsed_target)):
+            p_meta = next((c for c in cols_meta if c["name"] == parsed_target), None)
+            if task_type in {"regression", "forecast"} and p_meta and p_meta["type"] not in NUMERIC_PG_TYPES:
+                target_col = semantic_pick
+            else:
+                # If semantic match is much stronger than LLM's pick (e.g. 'количество заказов' -> orders_count vs monthly_income), prefer semantic_pick
+                p_score = _score_column_semantic(str(parsed_target), user_query.lower())
+                s_score = _score_column_semantic(str(semantic_pick), user_query.lower()) if semantic_pick else 0
+                target_col = semantic_pick if (semantic_pick and s_score >= p_score + 3) else parsed_target
+        else:
+            # For forecast on a table with no numeric columns (e.g. public.orders), allow None (= COUNT(*))
+            target_col = None if (task_type == "forecast" and not _has_numeric_target(cols_meta)) else semantic_pick
+
+    # Final zero-crash guard for regression with no numeric target
+    if task_type == "regression" and target_col is None:
+        if time_col and not forced_task_type:
+            task_type = "forecast"
+        else:
+            return fallback
 
     features = [c for c in (parsed.get("feature_cols") or []) if c in tcols and c != target_col]
     if not features:
@@ -360,11 +554,21 @@ def plan_ml_task(
         except Exception:
             k_val = None
 
-    title = str(parsed.get("dashboard_title") or fallback["dashboard_title"]).strip()[:60]
+    horizon_val = fallback.get("horizon")
+    if horizon_val is None and parsed.get("horizon") is not None:
+        try:
+            horizon_val = max(1, min(24, int(parsed["horizon"])))
+        except Exception:
+            horizon_val = None
+
+    title = str(parsed.get("dashboard_title") or fallback["dashboard_title"]).strip()[:55]
     return {
         "task_type": task_type,
         "table": table,
         "target_col": target_col,
+        "time_col": time_col,
+        "horizon": horizon_val,
+        "horizon_unit": fallback.get("horizon_unit"),
         "feature_cols": features,
         "k_clusters": k_val,
         "dashboard_title": title or fallback["dashboard_title"],
@@ -849,6 +1053,38 @@ def run_regression(
             }
         )
 
+    # Business-readable prediction summary & top categorical group breakdown
+    pred_vals = winner["preds"]
+    pred_summary = {
+        "actual_mean": round(sum(y_test) / max(1, len(y_test)), 2),
+        "predicted_mean": round(sum(pred_vals) / max(1, len(pred_vals)), 2),
+        "predicted_min": round(min(pred_vals), 2) if pred_vals else 0.0,
+        "predicted_max": round(max(pred_vals), 2) if pred_vals else 0.0,
+        "accuracy_pct": round(max(0.0, min(100.0, winner["R2"] * 100.0)), 1),
+        "avg_error": winner["MAE"],
+    }
+    group_averages: list[dict[str, Any]] = []
+    group_by_col_name: str | None = None
+    for cc in cat_cols:
+        if cc == target_col:
+            continue
+        buckets: dict[str, list[float]] = {}
+        for idx, yp in zip(test_idx, pred_vals):
+            gv = valid_rows[idx].get(cc)
+            if gv is not None and str(gv).strip():
+                buckets.setdefault(str(gv), []).append(yp)
+        if 2 <= len(buckets) <= 8:
+            group_by_col_name = cc
+            group_averages = [
+                {
+                    "group": k,
+                    "avg_predicted": round(sum(v) / len(v), 2),
+                    "count": len(v),
+                }
+                for k, v in sorted(buckets.items(), key=lambda x: -(sum(x[1]) / len(x[1])))
+            ]
+            break
+
     return {
         "task_type": "regression",
         "model_name": winner["model"],
@@ -858,6 +1094,9 @@ def run_regression(
         "extra_metrics": {
             "MAE": winner["MAE"],
             "test_samples": len(y_test),
+            "prediction_summary": pred_summary,
+            "group_by_col": group_by_col_name,
+            "group_averages": group_averages,
             "model_comparison": [
                 {"model": c["model"], "R2": c["R2"], "RMSE": c["RMSE"]} for c in candidates
             ],
@@ -1039,6 +1278,20 @@ def run_classification(
                 }
             )
 
+    class_dist = []
+    tot_test = max(1, len(y_test))
+    for cls in classes:
+        pred_cnt = sum(1 for yp in winner["y_pred"] if yp == cls)
+        actual_cnt = sum(1 for yt in y_test if yt == cls)
+        class_dist.append(
+            {
+                "class": cls,
+                "predicted_count": pred_cnt,
+                "predicted_share_pct": round(100.0 * pred_cnt / tot_test, 1),
+                "actual_count": actual_cnt,
+            }
+        )
+
     return {
         "task_type": "classification",
         "model_name": winner["model"],
@@ -1048,6 +1301,8 @@ def run_classification(
         "extra_metrics": {
             "classes": classes,
             "test_samples": len(y_test),
+            "accuracy_pct": round(winner["Accuracy"] * 100.0, 1),
+            "class_distribution": class_dist,
             "model_comparison": [
                 {"model": c["model"], "Accuracy": c["Accuracy"], "F1_macro": c["F1_macro"]}
                 for c in candidates
@@ -1266,6 +1521,351 @@ def run_clustering(
     }
 
 
+def _next_period_keys(last_dt: datetime, granularity: str, horizon: int) -> list[tuple[datetime, str]]:
+    """Generate `horizon` future chronological periods after `last_dt`."""
+    out: list[tuple[datetime, str]] = []
+    y, m = last_dt.year, last_dt.month
+    cur = last_dt
+    for i in range(1, horizon + 1):
+        if granularity == "month":
+            m += 1
+            if m > 12:
+                m = 1
+                y += 1
+            dt = datetime(y, m, 1)
+            out.append((dt, f"{y:04d}-{m:02d}"))
+        elif granularity == "week":
+            cur = cur + timedelta(days=7)
+            out.append((cur, cur.strftime("%Y-%m-%d")))
+        else:
+            cur = cur + timedelta(days=1)
+            out.append((cur, cur.strftime("%Y-%m-%d")))
+    return out
+
+
+def _smape(actuals: list[float], preds: list[float]) -> float:
+    if not actuals:
+        return 0.0
+    vals = []
+    for a, p in zip(actuals, preds):
+        denom = (abs(a) + abs(p)) / 2.0
+        vals.append(abs(a - p) / denom if denom > 1e-9 else 0.0)
+    return 100.0 * sum(vals) / len(vals)
+
+
+def _forecast_holt_damped(series: list[float], steps: int, alpha: float = 0.35, beta: float = 0.15, phi: float = 0.85) -> list[float]:
+    if not series:
+        return [0.0] * steps
+    if len(series) == 1:
+        return [series[0]] * steps
+    level = series[0]
+    trend = series[1] - series[0]
+    for y in series[1:]:
+        prev_level = level
+        level = alpha * y + (1.0 - alpha) * (prev_level + phi * trend)
+        trend = beta * (level - prev_level) + (1.0 - beta) * phi * trend
+    preds = []
+    phi_acc = 0.0
+    for h in range(1, steps + 1):
+        phi_acc += phi ** h
+        preds.append(level + phi_acc * trend)
+    return preds
+
+
+def _forecast_seasonal_ridge(series: list[float], steps: int, period: int) -> list[float]:
+    n = len(series)
+    if n < 3:
+        avg = sum(series) / max(1, n)
+        return [avg] * steps
+
+    def _feat(t: int) -> list[float]:
+        ang = 2.0 * math.pi * (t % period) / max(2, period)
+        return [t / max(1.0, float(n)), math.sin(ang), math.cos(ang)]
+
+    x_tr = [_feat(i) for i in range(n)]
+    x_tr_s, means, stds = _standardize(x_tr)
+    ym, w = _fit_ridge(x_tr_s, series, lam=2.5)
+    x_fut = [_feat(n + h) for h in range(steps)]
+    x_fut_s, _, _ = _standardize(x_fut, means, stds)
+    return [ym + sum(wi * xi for wi, xi in zip(w, row)) for row in x_fut_s]
+
+
+def _forecast_moving_avg_trend(series: list[float], steps: int) -> list[float]:
+    n = len(series)
+    if n == 0:
+        return [0.0] * steps
+    win = min(4, n)
+    recent_avg = sum(series[-win:]) / win
+    if n >= 2 * win:
+        prev_avg = sum(series[-2 * win : -win]) / win
+        slope = (recent_avg - prev_avg) / win
+    elif n >= 2:
+        slope = (series[-1] - series[0]) / max(1, n - 1)
+    else:
+        slope = 0.0
+    # Damp slope to prevent runaway extrapolation
+    return [recent_avg + slope * (0.75 ** h) * h for h in range(1, steps + 1)]
+
+
+def run_forecast(
+    rows: list[dict[str, Any]],
+    col_names: list[str],
+    target_col: str | None = None,
+    time_col: str | None = None,
+    horizon: int | None = None,
+    horizon_unit: str | None = None,
+) -> dict[str, Any]:
+    """
+    Time-series future forecasting engine (pure Python):
+    Aggregates historical rows by month/week/day, compares 3 forecasting models on chronological
+    holdout, refits the winner on 100% of history, and projects future periods where actuals=None.
+    """
+    num_cols, temp_cols, cat_cols = _detect_column_roles(col_names, rows)
+    chosen_time = time_col if (time_col and time_col in col_names) else (temp_cols[0] if temp_cols else None)
+    if not chosen_time:
+        raise ValueError("В таблице не найден столбец с датой/временем для прогноза на будущее")
+
+    # Parse (datetime, numeric_val_or_1, row)
+    use_count = target_col is None or target_col not in col_names
+    parsed_items: list[tuple[datetime, float, dict[str, Any]]] = []
+    for r in rows:
+        pt = _parse_temporal(r.get(chosen_time))
+        if not pt:
+            continue
+        dt = pt[0].replace(tzinfo=None)
+        if use_count:
+            parsed_items.append((dt, 1.0, r))
+        else:
+            if _is_numeric_value(r.get(target_col)):
+                parsed_items.append((dt, float(r[target_col]), r))
+
+    if len(parsed_items) < 4:
+        raise ValueError(f"Недостаточно записей с корректной датой в столбце '{chosen_time}' для прогноза")
+
+    parsed_items.sort(key=lambda x: x[0])
+    min_dt, max_dt = parsed_items[0][0], parsed_items[-1][0]
+    span_days = max(1, (max_dt - min_dt).days)
+    distinct_months = {(dt.year, dt.month) for dt, _, _ in parsed_items}
+
+    # Pick granularity (honoring user hint if data span supports it)
+    if horizon_unit == "month" and len(distinct_months) >= 4:
+        granularity = "month"
+    elif horizon_unit == "week" and span_days >= 21:
+        granularity = "week"
+    elif horizon_unit == "day" and span_days >= 5:
+        granularity = "day"
+    elif len(distinct_months) >= 8:
+        granularity = "month"
+    elif span_days >= 45:
+        granularity = "week"
+    else:
+        granularity = "day"
+
+    default_h = 3 if granularity == "month" else (6 if granularity == "week" else 7)
+    h_steps = max(1, min(18, int(horizon))) if horizon else default_h
+    gran_ru = {"month": "мес.", "week": "нед.", "day": "дн."}[granularity]
+    season_p = {"month": 12, "week": 4, "day": 7}[granularity]
+
+    # Decide aggregation mode: count / sum / avg
+    if use_count:
+        agg_mode = "count"
+        agg_label_ru = "Количество записей"
+    else:
+        tlow = str(target_col).lower()
+        avg_hints = ("price", "rate", "pct", "percent", "avg", "mean", "temp", "oee", "age", "score", "ratio")
+        agg_mode = "avg" if any(k in tlow for k in avg_hints) else "sum"
+        agg_label_ru = f"Среднее {target_col}" if agg_mode == "avg" else f"Сумма {target_col}"
+
+    # Aggregate into chronological buckets
+    buckets: dict[str, tuple[datetime, list[float]]] = {}
+    for dt, val, _ in parsed_items:
+        if granularity == "month":
+            b_dt = datetime(dt.year, dt.month, 1)
+            key = f"{dt.year:04d}-{dt.month:02d}"
+        elif granularity == "week":
+            b_dt = datetime(dt.year, dt.month, dt.day) - timedelta(days=dt.weekday())
+            key = b_dt.strftime("%Y-%m-%d")
+        else:
+            b_dt = datetime(dt.year, dt.month, dt.day)
+            key = b_dt.strftime("%Y-%m-%d")
+        if key not in buckets:
+            buckets[key] = (b_dt, [])
+        buckets[key][1].append(val)
+
+    ordered_keys = sorted(buckets.keys())
+    hist_dts = [buckets[k][0] for k in ordered_keys]
+    hist_vals: list[float] = []
+    for k in ordered_keys:
+        vs = buckets[k][1]
+        if agg_mode == "avg":
+            hist_vals.append(round(sum(vs) / len(vs), 2))
+        else:
+            hist_vals.append(round(sum(vs), 2))
+
+    # Drop a severely partial trailing bucket if last bucket is <25% of median (common on cut-off dates)
+    if len(hist_vals) >= 6:
+        med = sorted(hist_vals)[len(hist_vals) // 2]
+        if med > 0 and hist_vals[-1] < 0.25 * med:
+            ordered_keys.pop()
+            hist_dts.pop()
+            hist_vals.pop()
+
+    n_hist = len(hist_vals)
+    if n_hist < 3:
+        raise ValueError("Слишком мало временных периодов для построения прогноза (нужно минимум 3)")
+
+    non_neg = all(v >= 0 for v in hist_vals)
+    val_len = max(1, min(4, n_hist // 4))
+    train_s = hist_vals[:-val_len]
+    val_s = hist_vals[-val_len:]
+
+    def _clamp(seq: list[float]) -> list[float]:
+        return [round(max(0.0, v) if non_neg else v, 2) for v in seq]
+
+    model_fns = [
+        ("Trend+Seasonal Ridge", lambda s, st: _clamp(_forecast_seasonal_ridge(s, st, season_p))),
+        ("Holt Damped Trend", lambda s, st: _clamp(_forecast_holt_damped(s, st))),
+        ("MovingAvg+Trend", lambda s, st: _clamp(_forecast_moving_avg_trend(s, st))),
+    ]
+    candidates: list[dict[str, Any]] = []
+    for mname, mfn in model_fns:
+        val_preds = mfn(train_s, val_len)
+        sm = _smape(val_s, val_preds)
+        rmse = math.sqrt(sum((a - p) ** 2 for a, p in zip(val_s, val_preds)) / val_len)
+        acc_pct = round(max(0.0, min(99.5, 100.0 - sm)), 1)
+        candidates.append(
+            {
+                "model": mname,
+                "Accuracy_pct": acc_pct,
+                "SMAPE": round(sm, 2),
+                "RMSE": round(rmse, 2),
+                "fn": mfn,
+            }
+        )
+
+    winner = min(candidates, key=lambda c: c["SMAPE"])
+    future_preds = winner["fn"](hist_vals, h_steps)
+    future_periods = _next_period_keys(hist_dts[-1], granularity, h_steps)
+    err_band = max(winner["RMSE"], abs(sum(hist_vals) / n_hist) * 0.05)
+
+    # Build showcase rows: History (actual_val set, predicted_val=None except last bridge point) + Future (actual_val=None, predicted_val set!)
+    showcase: list[dict[str, Any]] = []
+    # Keep at most 24 most recent historical periods on chart for readability
+    hist_offset = max(0, n_hist - 24)
+    for idx_h in range(hist_offset, n_hist):
+        is_last_hist = idx_h == n_hist - 1
+        val = hist_vals[idx_h]
+        showcase.append(
+            {
+                "point_order": len(showcase) + 1,
+                "period_label": ordered_keys[idx_h],
+                "is_future": False,
+                "actual_val": val,
+                "predicted_val": val if is_last_hist else None,
+                "lower_val": None,
+                "upper_val": None,
+            }
+        )
+    for (_, p_lbl), fval in zip(future_periods, future_preds):
+        lo = round(max(0.0, fval - err_band) if non_neg else (fval - err_band), 2)
+        hi = round(fval + err_band, 2)
+        showcase.append(
+            {
+                "point_order": len(showcase) + 1,
+                "period_label": p_lbl,
+                "is_future": True,
+                "actual_val": None,
+                "predicted_val": fval,
+                "lower_val": lo,
+                "upper_val": hi,
+            }
+        )
+
+    hist_avg = round(sum(hist_vals) / n_hist, 2)
+    recent_win = min(h_steps, n_hist)
+    recent_avg = round(sum(hist_vals[-recent_win:]) / recent_win, 2)
+    fc_total = round(sum(future_preds), 2)
+    fc_avg = round(fc_total / max(1, len(future_preds)), 2)
+    change_pct = round(100.0 * (fc_avg - recent_avg) / recent_avg, 1) if abs(recent_avg) > 1e-9 else 0.0
+
+    # Group breakdown (projected share by top categorical column if present)
+    group_breakdown: list[dict[str, Any]] = []
+    group_by_col_name: str | None = None
+    for cc in cat_cols:
+        if cc == target_col or cc == chosen_time:
+            continue
+        g_sums: dict[str, float] = {}
+        for _, val, r in parsed_items:
+            gv = r.get(cc)
+            if gv is not None and str(gv).strip():
+                g_sums[str(gv)] = g_sums.get(str(gv), 0.0) + val
+        if 2 <= len(g_sums) <= 8:
+            group_by_col_name = cc
+            tot_g = sum(g_sums.values()) or 1.0
+            group_breakdown = [
+                {
+                    "group": k,
+                    "share_pct": round(100.0 * v / tot_g, 1),
+                    "projected_total": round(fc_total * (v / tot_g), 1) if agg_mode != "avg" else round(v / max(1, sum(1 for _, _, r in parsed_items if str(r.get(cc)) == k)), 2),
+                }
+                for k, v in sorted(g_sums.items(), key=lambda x: -x[1])
+            ]
+            break
+
+    # Feature importance: categorical group shares or period variability
+    feat_imp = [
+        {"feature": f"{group_by_col_name}={g['group']}", "importance": round(g["share_pct"] / 100.0, 4), "direction": "positive"}
+        for g in group_breakdown[:8]
+    ]
+
+    forecast_summary = {
+        "metric_label": agg_label_ru,
+        "time_col": chosen_time,
+        "granularity": granularity,
+        "granularity_ru": gran_ru,
+        "agg_mode": agg_mode,
+        "history_periods": n_hist,
+        "history_start": ordered_keys[0],
+        "history_end": ordered_keys[-1],
+        "history_avg_per_period": hist_avg,
+        "recent_avg_per_period": recent_avg,
+        "last_period_label": ordered_keys[-1],
+        "last_period_val": hist_vals[-1],
+        "forecast_horizon": h_steps,
+        "forecast_start": future_periods[0][1],
+        "forecast_end": future_periods[-1][1],
+        "forecast_total": fc_total,
+        "forecast_avg_per_period": fc_avg,
+        "change_vs_recent_pct": change_pct,
+        "accuracy_pct": winner["Accuracy_pct"],
+        "future_points": [
+            {"period": p_lbl, "forecast": fval, "range": f"{round(max(0.0, fval - err_band) if non_neg else fval - err_band, 1)}–{round(fval + err_band, 1)}"}
+            for (_, p_lbl), fval in zip(future_periods, future_preds)
+        ],
+    }
+
+    return {
+        "task_type": "forecast",
+        "model_name": winner["model"],
+        "target_col": target_col or "__count__",
+        "sample_count": len(parsed_items),
+        "metrics": [("Accuracy_pct", winner["Accuracy_pct"]), ("Forecast_Total", fc_total)],
+        "extra_metrics": {
+            "RMSE": winner["RMSE"],
+            "SMAPE": winner["SMAPE"],
+            "forecast_summary": forecast_summary,
+            "group_by_col": group_by_col_name,
+            "group_breakdown": group_breakdown,
+            "model_comparison": [
+                {"model": c["model"], "Accuracy_pct": c["Accuracy_pct"], "SMAPE": c["SMAPE"]}
+                for c in candidates
+            ],
+        },
+        "feature_importance": feat_imp,
+        "showcase_rows": showcase,
+    }
+
+
 def execute_ml_pipeline(
     rows: list[dict[str, Any]],
     col_names: list[str],
@@ -1273,6 +1873,15 @@ def execute_ml_pipeline(
 ) -> dict[str, Any]:
     """Dispatch ML execution based on planner decision."""
     task_type = plan["task_type"]
+    if task_type == "forecast":
+        return run_forecast(
+            rows,
+            col_names,
+            target_col=plan.get("target_col"),
+            time_col=plan.get("time_col"),
+            horizon=plan.get("horizon"),
+            horizon_unit=plan.get("horizon_unit"),
+        )
     if task_type == "regression":
         return run_regression(rows, col_names, plan["target_col"], plan["feature_cols"])
     if task_type == "classification":
@@ -1289,34 +1898,118 @@ def generate_llm_summary(
     ollama_url: str,
     ollama_model: str,
 ) -> tuple[str, str]:
-    """Generate concise Russian summary text + styled HTML for OmegaBI CustomCard_base."""
-    m1, v1 = ml_result["metrics"][0]
-    m2, v2 = ml_result["metrics"][1]
-    top_feats = ", ".join(
+    """Generate business-focused Russian answer & recommendations (zero ML jargon) + HTML card."""
+    task_type = ml_result["task_type"]
+    extra = ml_result.get("extra_metrics") or {}
+    target_col = ml_result.get("target_col")
+    top_feats_list = ml_result.get("feature_importance", [])[:5]
+    top_feats_str = ", ".join(
         f"{f['feature']} ({int(round(f['importance'] * 100))}%)"
-        for f in ml_result.get("feature_importance", [])[:3]
+        for f in top_feats_list[:3]
     )
-    facts = {
-        "query": user_query,
-        "table": source_table,
-        "task_type": ml_result["task_type"],
-        "winner_model": ml_result["model_name"],
-        "target": ml_result.get("target_col"),
-        "samples": ml_result["sample_count"],
-        "metrics": {m1: v1, m2: v2, **ml_result.get("extra_metrics", {})},
-        "top_features": ml_result.get("feature_importance", [])[:5],
-    }
 
-    cluster_note = (
-        "Для кластеров обязательно дай короткие содержательные названия по их средним значениям (cluster_profiles).\n"
-        if ml_result["task_type"] == "clustering"
-        else ""
-    )
+    # Prepare strictly business-relevant facts (omit internal algorithm names so LLM stays on-topic)
+    if task_type == "forecast":
+        fs = extra.get("forecast_summary") or {}
+        facts: dict[str, Any] = {
+            "вопрос_пользователя": user_query,
+            "таблица": source_table,
+            "прогнозируемый_показатель": fs.get("metric_label"),
+            "период_истории": f"{fs.get('history_start')} — {fs.get('history_end')} ({fs.get('history_periods')} {fs.get('granularity_ru')})",
+            "среднее_в_истории_за_период": fs.get("history_avg_per_period"),
+            "последний_фактический_период": f"{fs.get('last_period_label')}: {fs.get('last_period_val')}",
+            "горизонт_прогноза": f"{fs.get('forecast_horizon')} {fs.get('granularity_ru')} ({fs.get('forecast_start')} — {fs.get('forecast_end')})",
+            "прогноз_по_периодам": fs.get("future_points"),
+            "итого_прогноз_за_весь_горизонт": fs.get("forecast_total"),
+            "средний_прогноз_за_период": fs.get("forecast_avg_per_period"),
+            "изменение_к_недавней_истории_проц": fs.get("change_vs_recent_pct"),
+            "точность_прогноза_проц": fs.get("accuracy_pct"),
+            "разбивка_по_группам": extra.get("group_breakdown") or [],
+        }
+        header_title = f"Прогноз: {fs.get('metric_label', target_col or 'показатель')}"
+        header_sub = (
+            f"Горизонт: <b>+{fs.get('forecast_horizon')} {fs.get('granularity_ru')}</b> "
+            f"({fs.get('forecast_start')} — {fs.get('forecast_end')}) &nbsp;|&nbsp; "
+            f"Ожидаемый итог: <b>{fs.get('forecast_total')}</b> "
+            f"(среднее: <b>{fs.get('forecast_avg_per_period')}/{fs.get('granularity_ru')}</b>, "
+            f"{'+' if (fs.get('change_vs_recent_pct') or 0) >= 0 else ''}{fs.get('change_vs_recent_pct')}%) &nbsp;|&nbsp; "
+            f"Точность: <b>{fs.get('accuracy_pct')}%</b>"
+        )
+    elif task_type == "regression":
+        ps = extra.get("prediction_summary") or {}
+        facts = {
+            "вопрос_пользователя": user_query,
+            "таблица": source_table,
+            "показатель": target_col,
+            "записей_проанализировано": ml_result["sample_count"],
+            "средний_прогноз": ps.get("predicted_mean"),
+            "диапазон_прогноза": f"{ps.get('predicted_min')} — {ps.get('predicted_max')}",
+            "точность_прогноза_проц": ps.get("accuracy_pct"),
+            "среднее_отклонение": ps.get("avg_error"),
+            "средний_прогноз_по_группам": extra.get("group_averages") or [],
+            "главные_факторы_влияния": [
+                {
+                    "фактор": f["feature"],
+                    "вклад_проц": int(round(f["importance"] * 100)),
+                    "влияние": "повышает показатель" if f.get("direction") == "positive" else "снижает показатель",
+                }
+                for f in top_feats_list
+            ],
+        }
+        header_title = f"Аналитический вывод по показателю «{target_col}»"
+        header_sub = (
+            f"Средний прогноз: <b>{ps.get('predicted_mean')}</b> "
+            f"(диапазон: {ps.get('predicted_min')} – {ps.get('predicted_max')}) &nbsp;|&nbsp; "
+            f"Точность: <b>{ps.get('accuracy_pct')}%</b> &nbsp;|&nbsp; "
+            f"Записей: <b>{ml_result['sample_count']}</b>"
+        )
+    elif task_type == "classification":
+        facts = {
+            "вопрос_пользователя": user_query,
+            "таблица": source_table,
+            "целевой_признак": target_col,
+            "записей_проанализировано": ml_result["sample_count"],
+            "точность_прогноза_проц": extra.get("accuracy_pct"),
+            "распределение_классов": extra.get("class_distribution") or [],
+            "главные_факторы_влияния": [
+                {"фактор": f["feature"], "вклад_проц": int(round(f["importance"] * 100))}
+                for f in top_feats_list
+            ],
+        }
+        header_title = f"Прогноз категорий по «{target_col}»"
+        header_sub = (
+            f"Точность: <b>{extra.get('accuracy_pct')}%</b> &nbsp;|&nbsp; "
+            f"Записей: <b>{ml_result['sample_count']}</b> &nbsp;|&nbsp; "
+            f"Главные факторы: {html.escape(top_feats_str or '-')}"
+        )
+    else:
+        facts = {
+            "вопрос_пользователя": user_query,
+            "таблица": source_table,
+            "записей_проанализировано": ml_result["sample_count"],
+            "число_групп": int(ml_result["metrics"][1][1]),
+            "профили_групп": extra.get("cluster_profiles") or [],
+            "главные_различающие_признаки": [
+                {"фактор": f["feature"], "вклад_проц": int(round(f["importance"] * 100))}
+                for f in top_feats_list
+            ],
+        }
+        header_title = f"Сегментация данных ({int(ml_result['metrics'][1][1])} групп)"
+        header_sub = (
+            f"Записей: <b>{ml_result['sample_count']}</b> &nbsp;|&nbsp; "
+            f"Ключевые признаки разделения: {html.escape(top_feats_str or '-')}"
+        )
+
     prompt = (
-        "Ты бизнес- и технический аналитик данных. На русском языке напиши краткий, понятный и точный вывод по результатам AutoML-анализа.\n"
-        "Опирайся СТРОГО на переданные числа, не выдумывай метрики и столбцы.\n"
-        + cluster_note
-        + "Формат: 1 абзац главного вывода (2-3 предложения) и 3 коротких пункта рекомендаций.\n"
+        "Ты опытный бизнес-аналитик. Ответь пользователю НА РУССКОМ ЯЗЫКЕ прямо на его вопрос "
+        "простым, живым и понятным деловым языком, опираясь СТРОГО на переданные факты.\n"
+        "ЖЁСТКИЕ ПРАВИЛА:\n"
+        "1. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО писать про обучение ML-моделей, гиперпараметры, переобучение, "
+        "регуляризацию, полиномы, R2/RMSE/F1/SMAPE или названия алгоритмов (Ridge, Poly2, CART, Holt, K-Means).\n"
+        "2. В первом абзаце (2-3 предложения) дай ПРЯМОЙ ответ на вопрос пользователя с конкретными "
+        "прогнозными цифрами, периодами, долями или группами из фактов.\n"
+        "3. Затем напиши 3 короткие практические БИЗНЕС-рекомендации (что делать с заказами, клиентами, "
+        "сегментами или процессами — не с моделью!).\n"
         f"Факты:\n{json.dumps(facts, ensure_ascii=False)}"
     )
     text = _ollama_chat(
@@ -1327,12 +2020,27 @@ def generate_llm_summary(
         timeout=35,
     )
     if not text:
-        text = (
-            f"По таблице {source_table} (выборка {ml_result['sample_count']} записей) выполнена задача "
-            f"«{ml_result['task_type']}» лучшей моделью {ml_result['model_name']}. "
-            f"Ключевые метрики: {m1} = {v1}, {m2} = {v2}. "
-            f"Наиболее значимые признаки: {top_feats or 'не выделены'}."
-        )
+        if task_type == "forecast":
+            fs = extra.get("forecast_summary") or {}
+            pts_txt = ", ".join(f"{p['period']}: {p['forecast']}" for p in (fs.get("future_points") or [])[:4])
+            text = (
+                f"По показателю «{fs.get('metric_label')}» на горизонт {fs.get('forecast_horizon')} {fs.get('granularity_ru')} "
+                f"({fs.get('forecast_start')} — {fs.get('forecast_end')}) ожидается итог {fs.get('forecast_total')} "
+                f"(в среднем {fs.get('forecast_avg_per_period')} за {fs.get('granularity_ru')}, изменение к недавнему уровню: {fs.get('change_vs_recent_pct')}%).\n"
+                f"Прогноз по ближайшим периодам: {pts_txt}."
+            )
+        elif task_type == "regression":
+            ps = extra.get("prediction_summary") or {}
+            text = (
+                f"По показателю «{target_col}» (выборка {ml_result['sample_count']} записей) средний прогнозируемый уровень составляет "
+                f"{ps.get('predicted_mean')} (диапазон {ps.get('predicted_min')} – {ps.get('predicted_max')}, точность {ps.get('accuracy_pct')}%). "
+                f"Наибольшее влияние оказывают факторы: {top_feats_str or 'не выделены'}."
+            )
+        else:
+            text = (
+                f"Проанализировано {ml_result['sample_count']} записей из таблицы {source_table}. "
+                f"Ключевые факторы влияния: {top_feats_str or 'не выделены'}."
+            )
 
     def _fmt_line(raw_line: str) -> str:
         escaped = html.escape(raw_line.strip())
@@ -1344,15 +2052,9 @@ def generate_llm_summary(
         if line.strip()
     )
     summary_html = (
-        "<div style='font-family:sans-serif;text-align:left;padding:8px 12px;line-height:1.45;'>"
-        f"<div style='font-size:15px;font-weight:700;margin-bottom:6px;'>"
-        f"Аналитический вывод модели ({html.escape(ml_result['model_name'])})"
-        "</div>"
-        f"<div style='font-size:12px;opacity:0.78;margin-bottom:8px;'>"
-        f"{html.escape(m1)}: <b>{v1}</b> &nbsp;|&nbsp; {html.escape(m2)}: <b>{v2}</b> "
-        f"&nbsp;|&nbsp; Выборка: <b>{ml_result['sample_count']}</b> &nbsp;|&nbsp; "
-        f"Топ признаки: {html.escape(top_feats or '-')}"
-        "</div>"
+        "<div style='font-family:sans-serif;text-align:left;padding:8px 12px;line-height:1.48;'>"
+        f"<div style='font-size:15px;font-weight:700;margin-bottom:6px;'>{html.escape(header_title)}</div>"
+        f"<div style='font-size:12px;opacity:0.8;margin-bottom:10px;'>{header_sub}</div>"
         f"<div style='font-size:13px;'>{lines_html}</div>"
         "</div>"
     )
