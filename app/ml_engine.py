@@ -1676,8 +1676,8 @@ def run_forecast(
         agg_mode = "avg" if any(k in tlow for k in avg_hints) else "sum"
         agg_label_ru = f"Среднее {target_col}" if agg_mode == "avg" else f"Сумма {target_col}"
 
-    # Aggregate into chronological buckets
-    buckets: dict[str, tuple[datetime, list[float]]] = {}
+    # Aggregate into chronological buckets and track observed date coverage per bucket
+    buckets: dict[str, tuple[datetime, list[float], datetime, datetime]] = {}
     for dt, val, _ in parsed_items:
         if granularity == "month":
             b_dt = datetime(dt.year, dt.month, 1)
@@ -1689,11 +1689,20 @@ def run_forecast(
             b_dt = datetime(dt.year, dt.month, dt.day)
             key = b_dt.strftime("%Y-%m-%d")
         if key not in buckets:
-            buckets[key] = (b_dt, [])
-        buckets[key][1].append(val)
+            buckets[key] = (b_dt, [val], dt, dt)
+        else:
+            prev_bdt, vals_list, prev_min, prev_max = buckets[key]
+            vals_list.append(val)
+            buckets[key] = (
+                prev_bdt,
+                vals_list,
+                dt if dt < prev_min else prev_min,
+                dt if dt > prev_max else prev_max,
+            )
 
     ordered_keys = sorted(buckets.keys())
     hist_dts = [buckets[k][0] for k in ordered_keys]
+    hist_spans = [(buckets[k][3].date() - buckets[k][2].date()).days + 1 for k in ordered_keys]
     hist_vals: list[float] = []
     for k in ordered_keys:
         vs = buckets[k][1]
@@ -1702,12 +1711,24 @@ def run_forecast(
         else:
             hist_vals.append(round(sum(vs), 2))
 
-    # Drop a severely partial trailing bucket if last bucket is <25% of median (common on cut-off dates)
-    if len(hist_vals) >= 6:
-        med = sorted(hist_vals)[len(hist_vals) // 2]
-        if med > 0 and hist_vals[-1] < 0.25 * med:
-            ordered_keys.pop()
+    # Schema-agnostic incomplete trailing bucket filter:
+    # Only drop the trailing bucket for additive metrics (sum/count) when:
+    # 1) Typical interior buckets actually span >= 3 calendar days (protects 1st-of-month snapshot tables
+    #    and Mon-Fri business schedules where all full weeks have identical span),
+    # 2) The last bucket covers < 65% of that typical active span (e.g. Mon-Wed = 3d vs typical 7d), AND
+    # 3) Its volume is < 70% of the historical median (never drops a real high-volume surge).
+    dropped_partial_period: str | None = None
+    if agg_mode in {"sum", "count"} and len(hist_vals) >= 5:
+        interior_spans = sorted(hist_spans[1:-1])
+        typical_span = interior_spans[len(interior_spans) // 2]
+        med_val = sorted(hist_vals[:-1])[len(hist_vals[:-1]) // 2]
+        last_span = hist_spans[-1]
+        is_partial_span = typical_span >= 3 and last_span < 0.65 * typical_span
+        is_partial_vol = med_val > 0 and hist_vals[-1] < 0.70 * med_val
+        if (is_partial_span and is_partial_vol) or (med_val > 0 and hist_vals[-1] < 0.25 * med_val):
+            dropped_partial_period = ordered_keys.pop()
             hist_dts.pop()
+            hist_spans.pop()
             hist_vals.pop()
 
     n_hist = len(hist_vals)

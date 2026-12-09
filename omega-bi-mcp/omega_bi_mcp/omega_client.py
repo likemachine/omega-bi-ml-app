@@ -1469,17 +1469,32 @@ class OmegaBIClient:
                         "type": "LineSeries",
                         "name": s2_name,
                         "dataFields": {x_key: xf, "valueY": y2},
+                        "stroke": "#ff9e18",
                         "strokeWidth": 3,
                         "sequencedInterpolation": True,
                         "sequencedInterpolationDelay": 80,
                         "bullets": {
                             "template": {"type": "Bullet"},
-                            "values": [{"type": "CircleBullet", "tooltipText": f"{s2_name} ({{{x_key}}}): {{valueY}}"}],
+                            "values": [
+                                {
+                                    "type": "CircleBullet",
+                                    "fill": "#ff9e18",
+                                    "stroke": "#ff9e18",
+                                    "tooltipText": f"{s2_name} ({{{x_key}}}): {{valueY}}",
+                                }
+                            ],
                         },
                     },
                 ],
                 "xAxes": [x_axis],
-                "yAxes": [{"id": "axis1", "type": "ValueAxis", "renderer": {"maxLabelPosition": 0.98}}],
+                "yAxes": [
+                    {
+                        "id": "axis1",
+                        "type": "ValueAxis",
+                        **({"min": 0} if not spec.get("allow_negative") else {}),
+                        "renderer": {"maxLabelPosition": 0.98},
+                    }
+                ],
             }
 
         if ctype in ("scatter", "bubble"):
@@ -1702,6 +1717,10 @@ class OmegaBIClient:
             "template": "DevExTable_base",
             "themes": ["system"],
             "type": "DevExTable",
+            "mapping": [
+                {"alias": c, "mappingType": "additional", "order": idx}
+                for idx, c in enumerate(resolved_cols)
+            ],
             "titles": [],
             "columns": table_columns,
             "general": {
@@ -2007,6 +2026,11 @@ class OmegaBIClient:
                 for r in srows
             ]
             # Row 2 (full width): History (actual bars) + Future (forecast line, NO fake actuals!)
+            allow_neg_fc = any(
+                (r.get("actual") is not None and r["actual"] < 0)
+                or (r.get("forecast") is not None and r["forecast"] < 0)
+                for r in fc_chart_rows
+            )
             widget_specs.append(
                 {
                     "chart_type": "combo",
@@ -2015,6 +2039,7 @@ class OmegaBIClient:
                     "y_field": "actual",
                     "y2_field": "forecast",
                     "series_names": ["Факт (история)", "Прогноз (будущее)"],
+                    "allow_negative": allow_neg_fc,
                     "data_rows": fc_chart_rows,
                     "x": 0,
                     "y": 10,
@@ -2138,6 +2163,9 @@ class OmegaBIClient:
                     }
                     for i, r in enumerate(pts)
                 ]
+                allow_neg_reg = any(
+                    r["actual"] < 0 or r["predicted"] < 0 for r in reg_chart_rows
+                )
                 widget_specs.append(
                     {
                         "chart_type": "combo",
@@ -2146,6 +2174,7 @@ class OmegaBIClient:
                         "y_field": "actual",
                         "y2_field": "predicted",
                         "series_names": ["Факт (история)", "Прогноз модели"],
+                        "allow_negative": allow_neg_reg,
                         "data_rows": reg_chart_rows,
                         "x": 0,
                         "y": 20,
